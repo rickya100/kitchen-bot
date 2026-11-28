@@ -10,6 +10,8 @@ This takes about an hour, start to finish. You'll set up five things, in this or
 
 At the end there's a section on keeping it running, and what it costs.
 
+> **Running it on a Raspberry Pi at home instead?** Do sections 1, 2 and 4 as written. In section 3 do only **3b** plus step 3 of 3a (create the project). You can skip billing, the budget alert and the server (3c). Then follow **section 6** instead of section 5.
+
 ---
 
 ## 1. A number for the bot
@@ -192,6 +194,106 @@ Now say `help` in the Kitchen group. The bot should reply within a few seconds.
 
 To see what it's doing: `sudo journalctl -u kitchen-bot -f` (Ctrl+C to stop watching).
 
+## 6. Option: a Raspberry Pi at home (instead of Google Cloud)
+
+The SIM stays in the phone with WhatsApp Business. The Pi only runs the bot, over your home Wi-Fi.
+
+**What you need:** a Raspberry Pi (a Zero 2 W is plenty; a Pi 4 or 5 also works), a microSD card of 16 GB or more, and a power supply that suits that Pi. If you buy a Zero 2 W, you don't need the version "with header".
+
+### 6a. Set up the SD card
+
+1. On your computer, install **Raspberry Pi Imager** from https://www.raspberrypi.com/software/.
+2. Choose your Pi model, then **Raspberry Pi OS (other)** › **Raspberry Pi OS Lite (64-bit)**, then your SD card.
+3. When it asks about OS customisation, click **Edit settings**:
+   - Hostname: `kitchen-bot`
+   - Username: `kitchen`, plus a password you'll remember
+   - Wi-Fi: your network name and password, country **GB**
+   - Time zone **Europe/London**
+   - **Services** tab: tick **Enable SSH** (use password authentication)
+4. Write the card, put it in the Pi and plug the Pi in. Give it about 5 minutes on first boot.
+
+### 6b. Connect to the Pi
+
+Open **Terminal** (Mac) or **PowerShell** (Windows) on your computer and run:
+
+```bash
+ssh kitchen@kitchen-bot.local
+```
+
+Type `yes` if it asks about trusting the host, then your Pi password. If `kitchen-bot.local` isn't found, look up the Pi's IP address on your router's device list and use `ssh kitchen@<that address>`.
+
+### 6c. Install Node.js and git, and check swap
+
+```bash
+sudo apt-get update && sudo apt-get -y upgrade
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs git
+node --version   # should print v22.something
+free -h          # look at the "Swap" line
+```
+
+If the Swap line shows less than 512M (a Zero 2 W only has 512 MB of memory, so swap matters), add a 1 GB swap file:
+
+```bash
+sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+### 6d. Get the code
+
+You're already logged in as the `kitchen` user, so there's no extra user to make:
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+cat ~/.ssh/id_ed25519.pub
+```
+
+Add that key to GitHub as a read-only deploy key, as in step 5c. Then:
+
+```bash
+git clone git@github.com:rickya100/kitchen-bot.git
+cd kitchen-bot
+npm ci --omit=dev      # takes a few minutes on a Zero
+cp .env.example .env
+```
+
+### 6e. Copy the service-account key over
+
+In a **second** Terminal/PowerShell window on your computer (not the Pi), run this, changing the file name to match your download:
+
+```bash
+scp ~/Downloads/kitchen-bot-xxxxxx.json kitchen@kitchen-bot.local:kitchen-bot/service-account.json
+```
+
+Back on the Pi: `chmod 600 ~/kitchen-bot/service-account.json`
+
+### 6f. Settings, checks and linking
+
+Do steps **5e, 5f and 5g** exactly as written, in the `~/kitchen-bot` folder on the Pi.
+
+On a **Zero 2 W**, lower the bot's memory limit before installing the service:
+
+```bash
+sed -i 's/max-old-space-size=384/max-old-space-size=256/' deploy/kitchen-bot.service
+```
+
+Then install it as a service (the same as 5h, without the `exit`):
+
+```bash
+sudo cp ~/kitchen-bot/deploy/kitchen-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now kitchen-bot
+sudo systemctl status kitchen-bot
+```
+
+It starts by itself whenever the Pi powers up, for example after a power cut.
+
+### 6g. Looking after the Pi
+
+- Keep it plugged in somewhere with good Wi-Fi (or an Ethernet cable on a Pi 4/5).
+- Every month or two: `sudo apt-get update && sudo apt-get -y upgrade`.
+- If the SD card dies, the only files you can't download again are `.env` and `service-account.json`. Keep copies on your computer: `scp kitchen@kitchen-bot.local:kitchen-bot/{.env,service-account.json} ~/Documents/`. Rebuilding is just this section again, plus relinking WhatsApp (two minutes with `npm run pair`).
+
 ---
 
 ## Using it
@@ -239,6 +341,7 @@ The list lives in the **Next Shop** tab of the sheet, so you can also edit it th
 
 | Thing | Cost | Notes |
 |---|---|---|
+| Raspberry Pi (instead of Google Cloud) | One-off: from about £14 for a Zero 2 W board, plus SD card and power supply | A couple of watts, so electricity is pennies a month |
 | Google Cloud e2-micro | £0 | Always Free: one e2-micro a month in us-west1, us-central1 or us-east1, 30 GB standard disk, 1 GB outbound data a month (the bot uses a small fraction of that). The external IP is the one thing to check (see 3c) |
 | Cloudflare Workers AI | £0 | 10,000 neurons a day on the free plan, and no overage charges on the free plan |
 | Google Sheets API | £0 | |
