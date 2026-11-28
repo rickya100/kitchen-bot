@@ -1,0 +1,24 @@
+{
+  "name": "kitchen-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp group bot that keeps the family shopping list in a Google Sheet",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "pair": "node src/index.js --pair",
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/check.js"
+  },
+  "dependencies": {
+    "@googleapis/sheets": "18.1.3",
+    "baileys": "7.0.0-rc14",
+    "pino": "10.4.0",
+    "qrcode-terminal": "0.12.0"
+  },
+  "license": "MIT",
+  "private": true
+}

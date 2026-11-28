@@ -1,0 +1,19 @@
+# systemd unit: copy to /etc/systemd/system/kitchen-bot.service
+[Unit]
+Description=Kitchen WhatsApp shopping list bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kitchen
+WorkingDirectory=/home/kitchen/kitchen-bot
+ExecStart=/usr/bin/node src/index.js
+Restart=always
+RestartSec=10
+# The e2-micro has 1 GB of RAM; keep Node well inside it.
+Environment=NODE_OPTIONS=--max-old-space-size=384
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

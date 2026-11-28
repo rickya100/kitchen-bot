@@ -1,0 +1,177 @@
+// Kitchen bot: a WhatsApp linked device (Baileys) that only listens in one group
+// and keeps the shopping list in the Google Sheet.
+//
+//   npm start          run the bot (shows a QR code the first time)
+//   npm run pair       link with an 8-character pairing code instead of a QR
+
+import { existsSync } from 'node:fs';
+import makeWASocket, {
+  useMultiFileAuthState,
+  fetchLatestBaileysVersion,
+  DisconnectReason,
+  downloadMediaMessage,
+  isJidGroup,
+  Browsers,
+} from 'baileys';
+import pino from 'pino';
+import qrcode from 'qrcode-terminal';
+import { KitchenBot } from './commands.js';
+import { SheetStore } from './sheet.js';
+import { makeVision } from './vision/index.js';
+
+if (existsSync('.env')) process.loadEnvFile('.env');
+
+const env = process.env;
+const GROUP_NAME = env.GROUP_NAME || 'Kitchen';
+const AUTH_DIR = env.AUTH_DIR || './auth';
+const PAIR = process.argv.includes('--pair');
+const logger = pino({ level: env.LOG_LEVEL || 'warn' });
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+for (const k of ['SHEET_ID', 'GOOGLE_APPLICATION_CREDENTIALS']) {
+  if (!env[k]) {
+    console.error(`Missing ${k} in .env (see .env.example)`);
+    process.exit(1);
+  }
+}
+
+const store = new SheetStore({ spreadsheetId: env.SHEET_ID, keyFile: env.GOOGLE_APPLICATION_CREDENTIALS });
+const vision = makeVision(env);
+const bot = new KitchenBot({ store, vision, shopperName: env.SHOPPER_NAME || 'Rich' });
+
+const title = await store.init();
+log(`Sheet OK: "${title}" (Next Shop and History tabs ready)`);
+
+let groupJid = env.KITCHEN_GROUP_JID || null;
+const sent = new Map(); // recent outgoing messages, for WhatsApp's retry requests
+let pairingRequested = false;
+let retries = 0;
+
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger,
+    browser: Browsers.ubuntu('Chrome'),
+    markOnlineOnConnect: false, // don't look "online" all day
+    syncFullHistory: false,
+    shouldIgnoreJid: (jid) => !isJidGroup(jid), // never even process private chats
+    getMessage: async (key) => sent.get(key.id),
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !state.creds.registered) {
+      if (PAIR) {
+        if (!pairingRequested) {
+          pairingRequested = true;
+          const number = (env.BOT_NUMBER || '').replace(/\D/g, '');
+          if (!number) {
+            console.error('Set BOT_NUMBER in .env (e.g. 447700900123) to use a pairing code.');
+            process.exit(1);
+          }
+          const code = await sock.requestPairingCode(number);
+          log(`Pairing code: ${code.match(/.{1,4}/g).join('-')}`);
+          log('On the bot phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead.');
+        }
+      } else {
+        log('Scan this with the bot phone: WhatsApp > Settings > Linked devices > Link a device');
+        qrcode.generate(qr, { small: true });
+      }
+    }
+
+    if (connection === 'open') {
+      retries = 0;
+      log('Connected to WhatsApp.');
+      try {
+        const groups = await sock.groupFetchAllParticipating();
+        const match = Object.values(groups).find((g) => g.subject?.trim().toLowerCase() === GROUP_NAME.toLowerCase());
+        if (env.KITCHEN_GROUP_JID) groupJid = env.KITCHEN_GROUP_JID;
+        else if (match) groupJid = match.id;
+        if (groupJid) log(`Listening only in "${GROUP_NAME}" (${groupJid}).`);
+        else log(`Not in a group called "${GROUP_NAME}" yet. Add the bot number to it, then restart.`);
+      } catch (err) {
+        log('Could not list groups:', err.message);
+      }
+    }
+
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        log(`Logged out by WhatsApp. Stop the bot, delete the "${AUTH_DIR}" folder and link again.`);
+        process.exit(1);
+      }
+      const delay = Math.min(60_000, 2_000 * 2 ** retries++);
+      log(`Connection closed (${code ?? 'unknown'}). Reconnecting in ${delay / 1000}s.`);
+      setTimeout(() => start().catch((e) => log('Restart failed:', e.message)), delay);
+    }
+  });
+
+  // A group renamed to "Kitchen" after start-up.
+  sock.ev.on('groups.update', (updates) => {
+    for (const u of updates) {
+      if (!env.KITCHEN_GROUP_JID && u.subject && u.subject.trim().toLowerCase() === GROUP_NAME.toLowerCase()) {
+        groupJid = u.id;
+        log(`Now listening in "${GROUP_NAME}" (${groupJid}).`);
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const msg of messages) {
+      try {
+        await handle(sock, msg);
+      } catch (err) {
+        log('Error handling message:', err.stack || err.message);
+        await reply(sock, msg, 'Sorry, something went wrong on my side. Try again in a minute.').catch(() => {});
+      }
+    }
+  });
+}
+
+/** Unwrap disappearing-message and view-once wrappers. */
+function content(msg) {
+  let m = msg.message;
+  for (let i = 0; i < 3 && m; i++) {
+    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m.documentWithCaptionMessage?.message;
+    if (!inner) break;
+    m = inner;
+  }
+  return m;
+}
+
+async function handle(sock, msg) {
+  if (!groupJid || msg.key.remoteJid !== groupJid || msg.key.fromMe) return; // only the Kitchen group
+  const m = content(msg);
+  if (!m) return;
+  const sender = msg.pushName || 'Someone';
+
+  if (m.imageMessage) {
+    await sock.sendPresenceUpdate('composing', groupJid).catch(() => {});
+    const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+    const text = await bot.handleImage(buffer, m.imageMessage.mimetype || 'image/jpeg', m.imageMessage.caption || '', sender);
+    if (text) await reply(sock, msg, text);
+    return;
+  }
+
+  const text = m.conversation || m.extendedTextMessage?.text;
+  if (!text) return;
+  const out = await bot.handleText(text, sender);
+  if (out) await reply(sock, msg, out);
+}
+
+async function reply(sock, msg, text) {
+  const res = await sock.sendMessage(groupJid, { text }, { quoted: msg });
+  if (res?.key?.id) {
+    sent.set(res.key.id, res.message);
+    if (sent.size > 200) sent.delete(sent.keys().next().value);
+  }
+}
+
+process.on('unhandledRejection', (e) => log('Unhandled:', e?.stack || e));
+start();
