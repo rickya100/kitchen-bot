@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# kb: look after the Kitchen bot on the phone. Type "kb" for the list.
+set -u
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$DIR" || exit 1
+LOG=logs/bot.log
+mkdir -p logs run
+
+running() { [ -f run/supervisor.pid ] && kill -0 "$(cat run/supervisor.pid)" 2>/dev/null; }
+wake()    { command -v termux-wake-lock >/dev/null && termux-wake-lock || true; }
+
+start() {
+  if running; then echo "The bot is already running."; return 0; fi
+  wake
+  # detached, so it keeps running after this terminal (or an ssh session) closes
+  if command -v setsid >/dev/null; then setsid nohup bash termux/supervise.sh </dev/null >/dev/null 2>&1 &
+  else nohup bash termux/supervise.sh </dev/null >/dev/null 2>&1 & fi
+  sleep 2
+  if running; then echo "Started. Say \"help\" in the Kitchen group to test it."; else echo "It didn't start. See: kb logs"; return 1; fi
+}
+
+stop() {
+  if ! running; then echo "The bot isn't running."; return 0; fi
+  local pid; pid="$(cat run/supervisor.pid)"
+  kill -TERM "$pid" 2>/dev/null
+  for _ in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  rm -f run/supervisor.pid
+  echo "Stopped."
+}
+
+status() {
+  if running; then echo "✓ The bot is running."
+  elif [ -f run/needs-you ]; then echo "✗ The bot has stopped: $(cat run/needs-you)"
+  else echo "✗ The bot isn't running. Start it with: kb start"; fi
+  if [ -f "$LOG" ]; then echo; echo "Last lines of the log:"; tail -n 8 "$LOG"; fi
+}
+
+newest_photo() {
+  local d
+  for d in "$HOME/storage/dcim/Camera" "$HOME/storage/downloads" /sdcard/DCIM/Camera /sdcard/Download; do
+    [ -d "$d" ] || continue
+    ls -t "$d"/*.jpg "$d"/*.jpeg "$d"/*.png "$d"/*.webp 2>/dev/null | head -1
+  done | head -1
+}
+
+case "${1:-help}" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop >/dev/null; start ;;
+  status)  status ;;
+  logs)    echo "(Ctrl+C to stop watching; Ctrl is on the extra keys row)"; touch "$LOG"; tail -n 40 -f "$LOG" ;;
+
+  pair)
+    if [ -f auth/creds.json ] && [ ! -f run/needs-you ]; then
+      read -r -p "WhatsApp is already linked. Unlink and link again? [y/N] " a
+      [ "$a" = y ] || [ "$a" = Y ] || exit 0
+    fi
+    stop >/dev/null
+    rm -rf auth run/needs-you
+    echo "Getting a pairing code. On WhatsApp Business: ⋮ > Linked devices > Link a device >"
+    echo "\"Link with phone number instead\", then type the code shown below."
+    trap 'true' INT   # Ctrl+C stops the pairing, not this script
+    node src/index.js --pair
+    trap - INT
+    if [ -f auth/creds.json ]; then start; else echo "Not linked. Try kb pair again."; fi
+    ;;
+
+  update)
+    was_running=0; running && was_running=1
+    old_lock="$(git rev-parse HEAD:package-lock.json 2>/dev/null || true)"
+    echo "Getting the latest version from GitHub..."
+    git pull --ff-only || { echo "Update failed (see above). Nothing was changed."; exit 1; }
+    if [ "$old_lock" != "$(git rev-parse HEAD:package-lock.json)" ]; then npm ci --omit=dev --no-audit --no-fund || exit 1; fi
+    # refresh the kb command and boot script in case they changed
+    PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+    sed "s#@DIR@#$DIR#g; s#@PREFIX@#$PREFIX#g" termux/boot.sh > "$HOME/.termux/boot/kitchen-bot" 2>/dev/null || true
+    echo "Now on: $(git log -1 --format='%h %s (%cd)' --date=short)"
+    if [ "$was_running" = 1 ]; then stop >/dev/null; start; fi
+    ;;
+
+  check)
+    if [ "${2:-}" = photo ]; then
+      p="$(newest_photo)"; [ -n "$p" ] || { echo "No photo found in Camera or Downloads."; exit 1; }
+      echo "Reading $p"; node scripts/check.js "$p"
+    else
+      node scripts/check.js "${2:-}"
+    fi
+    ;;
+
+  settings)
+    ${EDITOR:-nano} .env
+    if running; then stop >/dev/null; start; fi
+    ;;
+
+  *)
+    cat <<'HELP'
+kb start         start the bot (it also starts by itself when the phone turns on)
+kb stop          stop it
+kb restart       stop and start
+kb status        is it running? plus the last few log lines
+kb logs          watch the log live (Ctrl+C to stop watching)
+kb pair          link (or relink) WhatsApp
+kb update        get the latest version from GitHub and restart
+kb check         test the Google Sheet and Cloudflare
+kb check photo   read the newest photo from the camera, as a test
+kb settings      edit settings (.env), then restart
+HELP
+    ;;
+esac
