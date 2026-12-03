@@ -5,7 +5,7 @@ A WhatsApp bot for our "Kitchen" group. Send it a photo of the fridge note or ty
 - WhatsApp: [Baileys](https://github.com/WhiskeySockets/Baileys) linked device, listening in one group only
 - Sheet: Google Sheets API with a service account
 - Photos: Cloudflare Workers AI (free tier), swappable for any OpenAI-compatible vision API
-- Runs on a Google Cloud Always Free e2-micro under systemd
+- Runs on an old Android phone at home (Samsung A12) in Termux, £0 a month. A Linux server or Raspberry Pi also works (systemd unit in `deploy/`)
 
 **Setting it up:** follow [SETUP.md](SETUP.md).
 
@@ -19,5 +19,10 @@ A WhatsApp bot for our "Kitchen" group. Send it a photo of the fridge note or ty
 | `src/sheet.js` | Reads and writes the sheet; creates Next Shop and History tabs |
 | `src/vision/` | Photo reading providers (`cloudflare`, `openai`) |
 | `scripts/check.js` | `npm run check [photo.jpg]`: tests the sheet and photo reading without WhatsApp |
+| `termux/install.sh` | One-command install on the phone, in Termux (safe to re-run) |
+| `termux/from-mac.sh` | Sets the phone up from a Mac over USB (adb): installs Termux, battery settings, the bot, WhatsApp link |
+| `termux/kb` | The `kb` command on the phone: start, stop, status, logs, update, pair, check |
+| `termux/supervise.sh` | Keeps the bot running and restarts it; stops only when a person is needed |
+| `termux/boot.sh` | Termux:Boot script: starts the bot when the phone turns on |
 
 `npm test` runs the command and parsing tests (no network needed).

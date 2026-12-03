@@ -53,6 +53,16 @@ export class CloudflareVision {
     return parseListReply(result?.response ?? result?.choices?.[0]?.message?.content);
   }
 
+  /** Cheap test that the account ID, token and model work (no photo needed). */
+  async ping() {
+    if (/llama-3\.2-11b-vision/.test(this.model)) {
+      await this.run({ prompt: 'agree' }); // also accepts Meta's licence, once
+      this.agreed = true;
+    } else {
+      await this.run({ messages: [{ role: 'user', content: 'Say OK' }], max_tokens: 5 });
+    }
+  }
+
   messagesBody(buffer, mimeType) {
     return {
       messages: [

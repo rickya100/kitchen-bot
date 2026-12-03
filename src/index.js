@@ -3,6 +3,11 @@
 //
 //   npm start          run the bot (shows a QR code the first time)
 //   npm run pair       link with an 8-character pairing code instead of a QR
+//                      (exits by itself a few seconds after linking)
+//
+// Exit codes, used by termux/supervise.sh to decide whether to restart:
+//   2 = settings missing, 3 = logged out by WhatsApp (both need a person),
+//   anything else = restart.
 
 import { existsSync } from 'node:fs';
 import makeWASocket, {
@@ -27,11 +32,13 @@ const AUTH_DIR = env.AUTH_DIR || './auth';
 const PAIR = process.argv.includes('--pair');
 const logger = pino({ level: env.LOG_LEVEL || 'warn' });
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+const EXIT_SETTINGS = 2;
+const EXIT_LOGGED_OUT = 3;
 
 for (const k of ['SHEET_ID', 'GOOGLE_APPLICATION_CREDENTIALS']) {
   if (!env[k]) {
     console.error(`Missing ${k} in .env (see .env.example)`);
-    process.exit(1);
+    process.exit(EXIT_SETTINGS);
   }
 }
 
@@ -72,7 +79,7 @@ async function start() {
           const number = (env.BOT_NUMBER || '').replace(/\D/g, '');
           if (!number) {
             console.error('Set BOT_NUMBER in .env (e.g. 447700900123) to use a pairing code.');
-            process.exit(1);
+            process.exit(EXIT_SETTINGS);
           }
           const code = await sock.requestPairingCode(number);
           log(`Pairing code: ${code.match(/.{1,4}/g).join('-')}`);
@@ -97,13 +104,18 @@ async function start() {
       } catch (err) {
         log('Could not list groups:', err.message);
       }
+      if (PAIR) {
+        // Give WhatsApp a few seconds to finish saving the login, then hand over.
+        log('Linked. Finishing up...');
+        setTimeout(() => process.exit(0), 10_000);
+      }
     }
 
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        log(`Logged out by WhatsApp. Stop the bot, delete the "${AUTH_DIR}" folder and link again.`);
-        process.exit(1);
+        log(`Logged out by WhatsApp. Link it again (on the phone: kb pair).`);
+        process.exit(EXIT_LOGGED_OUT);
       }
       const delay = Math.min(60_000, 2_000 * 2 ** retries++);
       log(`Connection closed (${code ?? 'unknown'}). Reconnecting in ${delay / 1000}s.`);
