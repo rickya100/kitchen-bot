@@ -33,6 +33,8 @@ status() {
   if running; then echo "✓ The bot is running."
   elif [ -f run/needs-you ]; then echo "✗ The bot has stopped: $(cat run/needs-you)"
   else echo "✗ The bot isn't running. Start it with: kb start"; fi
+  [ -f run/update-waiting ] && echo "! $(cat run/update-waiting)"
+  echo "Version: $(git log -1 --format='%h %s (%cd)' --date=short)"
   if [ -f "$LOG" ]; then echo; echo "Last lines of the log:"; tail -n 8 "$LOG"; fi
 }
 
@@ -68,19 +70,11 @@ case "${1:-help}" in
 
   update)
     was_running=0; running && was_running=1
-    old_lock="$(git rev-parse HEAD:package-lock.json 2>/dev/null || true)"
     echo "Getting the latest version from GitHub..."
-    # Code edited by hand on the phone would block the update: put it aside (git stash).
-    if ! git diff --quiet; then
-      git stash push -q -m "kb update $(date +%F)" && echo "Put aside local code edits (see: git stash list)."
-    fi
-    git pull --ff-only || { echo "Update failed (see above). Nothing was changed."; exit 1; }
-    if [ "$old_lock" != "$(git rev-parse HEAD:package-lock.json)" ]; then npm ci --omit=dev --no-audit --no-fund || exit 1; fi
-    # refresh the kb command and boot script in case they changed
-    PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
-    sed "s#@DIR@#$DIR#g; s#@PREFIX@#$PREFIX#g" termux/boot.sh > "$HOME/.termux/boot/kitchen-bot" 2>/dev/null || true
-    echo "Now on: $(git log -1 --format='%h %s (%cd)' --date=short)"
-    if [ "$was_running" = 1 ]; then stop >/dev/null; start; fi
+    bash termux/update.sh; code=$?
+    [ "$code" = 1 ] && exit 1
+    rm -f run/update-waiting
+    if [ "$was_running" = 1 ] && [ "$code" = 0 ]; then stop >/dev/null; start; fi
     ;;
 
   check)
@@ -105,7 +99,7 @@ kb restart       stop and start
 kb status        is it running? plus the last few log lines
 kb logs          watch the log live (Ctrl+C to stop watching)
 kb pair          link (or relink) WhatsApp
-kb update        get the latest version from GitHub and restart
+kb update        get the latest version now (it also updates itself every hour)
 kb check         test the Google Sheet and Cloudflare
 kb check photo   read the newest photo from the camera, as a test
 kb settings      edit settings (.env), then restart
