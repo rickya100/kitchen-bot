@@ -28,7 +28,10 @@ warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*"; }
 ask()  { # ask VAR "question" ; leaves VAR alone if already set or no keyboard
   local var="$1" q="$2" ans
   [ -n "${!var:-}" ] && return 0
-  if [ -t 0 ]; then read -r -p "$q " ans; printf -v "$var" '%s' "$ans"; fi
+  if [ -t 0 ]; then
+    if [ "${3:-}" = secret ]; then read -r -s -p "$q (it won't show as you paste) " ans; echo; else read -r -p "$q " ans; fi
+    printf -v "$var" '%s' "$ans"
+  fi
 }
 # Set KEY=VALUE in .env, replacing an existing line or adding one.
 set_env() {
@@ -72,7 +75,7 @@ fi
 [ -n "${BOT_NUMBER:-}" ] && set_env BOT_NUMBER "$(printf '%s' "$BOT_NUMBER" | tr -cd 0-9 | sed 's/^0/44/')"
 if [ -z "$(get_env CF_ACCOUNT_ID)" ]; then ask CF_ACCOUNT_ID "Cloudflare account ID (long-press to paste):"; fi
 [ -n "${CF_ACCOUNT_ID:-}" ] && set_env CF_ACCOUNT_ID "$(printf '%s' "$CF_ACCOUNT_ID" | tr -d '[:space:]')"
-if [ -z "$(get_env CF_API_TOKEN)" ]; then ask CF_API_TOKEN "Cloudflare API token (long-press to paste):"; fi
+if [ -z "$(get_env CF_API_TOKEN)" ]; then ask CF_API_TOKEN "Cloudflare API token (long-press to paste):" secret; fi
 [ -n "${CF_API_TOKEN:-}" ] && set_env CF_API_TOKEN "$(printf '%s' "$CF_API_TOKEN" | tr -d '[:space:]')"
 chmod 600 .env
 

@@ -28,16 +28,23 @@ DL=/sdcard/Download
 say()  { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31mXX  %s\033[0m\n' "$*"; exit 1; }
-ask()  { # ask VAR "question"  (skips if already set)
+ask()  { # ask VAR "question" [secret]  (skips if already set; "secret" hides what's typed)
   eval "local cur=\${$1:-}"
   if [ -z "$cur" ]; then
     [ -t 0 ] || die "$1 is not set and there's no keyboard to ask on."
-    local ans; read -r -p "$2 " ans; eval "$1=\$ans"
+    local ans
+    if [ "${3:-}" = secret ]; then read -r -s -p "$2 (it won't show as you paste) " ans; echo; else read -r -p "$2 " ans; fi
+    eval "$1=\$ans"
   fi
 }
 a()    { adb shell "$@" 2>/dev/null | tr -d '\r'; }
 TTY=-T; [ -t 0 ] && [ -t 1 ] && TTY=-t     # interactive terminal, or run by a script/Claude
-phone(){ ssh -i "$SSH_KEY" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$@" localhost; }
+# phone [ssh options] [command]: ssh options must come before the host, the command after it.
+phone(){
+  local o=()
+  while case "${1:-}" in -o) o+=("$1" "$2"); shift 2 ;; -?*) o+=("$1"); shift ;; *) false ;; esac; do :; done
+  ssh -i "$SSH_KEY" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR ${o[@]+"${o[@]}"} localhost "$@"
+}
 
 # ----------------------------------------------------------------- adb
 say "Looking for the phone"
@@ -102,7 +109,7 @@ fi
 echo "Google key: $KEY_FILE"
 ask BOT_NUMBER    "The bot's giffgaff number, starting 44 (e.g. 447700900123):"
 ask CF_ACCOUNT_ID "Cloudflare account ID:"
-ask CF_API_TOKEN  "Cloudflare API token:"
+ask CF_API_TOKEN  "Cloudflare API token:" secret
 BOT_NUMBER="$(printf '%s' "$BOT_NUMBER" | tr -cd 0-9 | sed 's/^0/44/')"
 sed -e "s|^BOT_NUMBER=.*|BOT_NUMBER=$BOT_NUMBER|" \
     -e "s|^CF_ACCOUNT_ID=.*|CF_ACCOUNT_ID=$(printf '%s' "$CF_ACCOUNT_ID" | tr -d '[:space:]')|" \
