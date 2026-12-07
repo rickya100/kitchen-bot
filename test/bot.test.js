@@ -2,18 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseItem, parseItems, mergeItems, findRow } from '../src/parse.js';
 import { parseListReply } from '../src/vision/prompt.js';
-import { KitchenBot } from '../src/commands.js';
+import { KitchenBot, ingredientQuery } from '../src/commands.js';
 
 class FakeStore {
   constructor() {
     this.list = [];
     this.history = [];
-    this.recipes = [{ id: 'R001', name: 'Spaghetti bolognese' }, { id: 'R003', name: 'Veggie chilli' }];
+    this.recipes = [{ id: 'R001', name: 'Spaghetti bolognese' }, { id: 'R003', name: 'Veggie chilli' }, { id: 'R004', name: 'Tofu stir fry' }, { id: 'R005', name: 'Thai curry' }];
     this.ingredients = [
       { recipeId: 'R001', ingredient: 'Onion', qty: '1', unit: '' },
       { recipeId: 'R001', ingredient: 'Beef mince', qty: '500', unit: 'g' },
       { recipeId: 'R003', ingredient: 'Onion', qty: '2', unit: '' },
       { recipeId: 'R003', ingredient: 'Kidney beans', qty: '2', unit: 'tin' },
+      { recipeId: 'R004', ingredient: 'Firm tofu', qty: '1', unit: 'pack' },
+      { recipeId: 'R004', ingredient: 'Spring onions', qty: '1', unit: 'bunch' },
+      { recipeId: 'r005', ingredient: 'Smoked Tofu', qty: '200', unit: 'g' },
+      { recipeId: 'R005', ingredient: 'Tomatoes', qty: '3', unit: '' },
     ];
   }
   async getList() { return this.list.map((r) => ({ ...r })); }
@@ -133,4 +137,44 @@ test('parseListReply tolerates fences and chatter', () => {
   assert.deepEqual(parseListReply('[]'), []);
   assert.deepEqual(parseListReply(['Eggs']), [{ item: 'Eggs', qty: '', unit: '' }]);
   assert.throws(() => parseListReply('no idea'));
+});
+
+test('ingredientQuery spots searches and leaves other chat alone', () => {
+  const cases = {
+    'Show recipes with tofu': 'tofu',
+    'recipes with tofu': 'tofu',
+    'recipes tofu': 'tofu',
+    'any recipes using chickpeas?': 'chickpeas',
+    'tofu recipes': 'tofu',
+    'Can you show me the recipes that have spring onions please': 'spring onions',
+    'what can we make with tofu?': 'tofu',
+    'meals with tofu and tomatoes': 'tofu and tomatoes',
+    'find recipes for tofu': 'tofu',
+  };
+  for (const [text, want] of Object.entries(cases)) assert.equal(ingredientQuery(text), want, text);
+  for (const text of ['recipes', 'recipes R001 R3', 'I\'ll do the dishes', 'meals for the week', 'show me recipes', 'show me all the recipes', 'any good recipes', 'find my keys', 'this week R001'])
+    assert.equal(ingredientQuery(text), null, text);
+});
+
+test('recipes with an ingredient lists matching recipes', async () => {
+  const { store, bot } = mk();
+  const r = await bot.handleText('Show recipes with tofu', 'Alexandra');
+  assert.match(r, /Recipes with tofu \(2\)/);
+  assert.match(r, /R004 Tofu stir fry/);
+  assert.match(r, /R005 Thai curry/);
+  assert.doesNotMatch(r, /R001/);
+  assert.equal(store.list.length, 0, 'a search never changes the list');
+  assert.match(await bot.handleText('recipes onion', 'Rich'), /\(3\)/); // Onion (x2 recipes) + Spring onions
+  assert.match(await bot.handleText('recipes with tomato', 'Rich'), /R005 Thai curry/);
+  const both = await bot.handleText('recipes with tofu and tomatoes', 'Rich');
+  assert.match(both, /\(1\):\nR005/);
+  assert.match(await bot.handleText('recipes with halloumi', 'Rich'), /No recipes with halloumi/);
+  assert.match(await bot.handleText('show me recipes', 'Rich'), /^Recipes:/);
+  assert.match(await bot.handleText('recipes R4', 'Rich'), /Added ingredients for Tofu stir fry/);
+});
+
+test('add strips "to the list"', async () => {
+  const { store, bot } = mk();
+  await bot.handleText('Add porridge to the list', 'Alexandra');
+  assert.equal(store.list[0].item, 'Porridge');
 });

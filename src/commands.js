@@ -11,6 +11,7 @@ export const HELP = `Kitchen bot commands:
 • *add* milk, 2 tins tomatoes, 500g mince
 • *remove* milk (or remove 3)
 • *recipes*: show recipe IDs
+• *recipes with* tofu: recipes that use an ingredient
 • *this week* R003 R007: add those recipes' ingredients
 • *shop*: tell Rich the list is ready for Tesco
 • *done*: after the shop, clear the list (saved to History)
@@ -73,7 +74,7 @@ export class KitchenBot {
     }
 
     if ((m = text.match(/^(?:add|need|get|buy|\+)\s*:?\s+(.+)$/is))) {
-      const items = parseItems(m[1]);
+      const items = parseItems(m[1].replace(/\s+(?:on|to|onto)\s+(?:the\s+)?(?:shopping\s+)?list\s*[.!]*\s*$/i, ''));
       if (!items.length) return null;
       return this.addToList(items, { source: 'text', by: sender });
     }
@@ -82,11 +83,14 @@ export class KitchenBot {
       return this.removeFromList(m[1]);
     }
 
-    if (/^recipes?$/i.test(lower)) {
+    if (/^(?:(?:show|list|see|all|our)(?:\s+(?:me|us))?\s+)?(?:(?:all|the|our)\s+)?recipes?$/i.test(lower)) {
       const recipes = await this.store.getRecipes();
       if (!recipes.length) return 'No recipes in the sheet yet.';
       return 'Recipes:\n' + recipes.map((r) => `${r.id} ${r.name}`).join('\n') + '\n\nSay e.g. "this week R001 R003".';
     }
+
+    const q = ingredientQuery(text);
+    if (q) return this.searchRecipes(q);
 
     if ((m = text.match(/^(?:this week|week|cook|recipes?)\s*:?\s+(.+)$/is))) {
       return this.addRecipes(m[1], sender);
@@ -134,6 +138,23 @@ export class KitchenBot {
     if (removed.length) parts.push(`Removed: ${removed.map((r) => r.item).join(', ')}.`);
     if (missing.length) parts.push(`Couldn't find: ${missing.join(', ')}. Say "list" to see the numbers.`);
     return parts.join(' ');
+  }
+
+  /** "recipes with tofu": list recipes whose ingredients (or name) mention every search term. */
+  async searchRecipes(query) {
+    const terms = splitItems(query).map(words).filter((t) => t.length);
+    if (!terms.length) return null;
+    const [recipes, ingredients] = await Promise.all([this.store.getRecipes(), this.store.getIngredients()]);
+    const hits = recipes.filter((r) => {
+      const id = r.id.toUpperCase();
+      const texts = ingredients.filter((i) => i.recipeId.toUpperCase() === id).map((i) => i.ingredient);
+      texts.push(r.name);
+      return terms.every((t) => texts.some((x) => containsWords(words(x), t)));
+    });
+    const label = query.trim();
+    if (!hits.length) return `No recipes with ${label} in the sheet. Say "recipes" to see them all.`;
+    return `Recipes with ${label} (${hits.length}):\n` + hits.map((r) => `${r.id} ${r.name}`).join('\n') +
+      `\n\nSay e.g. "this week ${hits[0].id}" to add the ingredients.`;
   }
 
   async addRecipes(arg, sender) {
@@ -240,4 +261,44 @@ export class KitchenBot {
     }
     return `Now:\n${numbered(this.pending.items)}\n\nRight? Reply *yes* to add them.`;
   }
+}
+
+/** Lower-case words, each without a plural ending, so "Tomatoes" matches "tomato". */
+function words(s) {
+  return String(s || '').split(/\s+/).map(norm).filter(Boolean);
+}
+
+/** True if `needle` words appear in a row inside `hay` words. */
+function containsWords(hay, needle) {
+  for (let i = 0; i + needle.length <= hay.length; i++) {
+    if (needle.every((w, j) => hay[i + j] === w)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pull the ingredient out of a search like "show recipes with tofu",
+ * "any recipes using chickpeas?", "recipes tofu", "tofu recipes",
+ * "what can we make with tofu". Returns null if it isn't a search.
+ * "recipes R001" (IDs) is left for the add-to-week command.
+ */
+export function ingredientQuery(text) {
+  let s = text.trim().replace(/[?.!]+$/, '').replace(/\s+please$/i, '').trim();
+  s = s.replace(/^(?:(?:can|could) you\s+)?(?:please\s+)?/i, '');
+  const lead = '(?:(?:show|find|search|list|give|get|send|any|got|are there|do we have|what)(?:\\s+me|\\s+us)?\\s+)?(?:(?:all|any|the|some)\\s+)?(?:(?:of\\s+)?(?:the|our)\\s+)?';
+  let m;
+  if ((m = s.match(new RegExp(`^${lead}(?:recipes?|meals?|dishes)\\s+(?:with|using|that use|which use|that have|with some|containing|including|that include|that contain|featuring)\\s+(.+)$`, 'i')))) return clean(m[1]);
+  if ((m = s.match(/^(?:what|which)\s+(?:recipes?|meals?)?\s*(?:can|could)\s+(?:we|i)\s+(?:make|cook)\s+(?:with|using)\s+(.+)$/i))) return clean(m[1]);
+  if ((m = s.match(new RegExp(`^${lead}(\\S+(?:\\s+\\S+){0,2}?)\\s+recipes$`, 'i'))) && !m[1].split(/\s+/).every((w) => /^(?:my|all|the|our|show|list|any|some|me|us|see|good|nice|new|easy|quick|other|more)$/i.test(w))) return clean(m[1]);
+  if ((m = s.match(/^(?:search|find)\s+recipes?\s+(?:for\s+)?(.+)$/i))) return clean(m[1]);
+  if ((m = s.match(/^recipes?\s+(.+)$/i))) {
+    const tokens = m[1].split(/[\s,]+/).filter(Boolean);
+    if (tokens.every((t) => /^r?\d{1,4}$/i.test(t) || /^and$/i.test(t))) return null;
+    return clean(m[1]);
+  }
+  return null;
+}
+
+function clean(q) {
+  return q.replace(/^(?:some|the|any)\s+/i, '').replace(/\s+in\s+(?:it|them)$/i, '').trim() || null;
 }

@@ -153,6 +153,7 @@ In the Kitchen group:
 | `remove milk` or `remove 3` | Takes it off |
 | `list` | Shows the numbered list |
 | `recipes` | Shows recipe IDs from the sheet |
+| `recipes with tofu` | Lists recipes that use an ingredient (also `tofu recipes`, `recipes tofu`, `recipes with tofu and rice`). Never changes the list |
 | `this week R003 R007` | Adds those recipes' ingredients (names work too: `this week chilli`) |
 | `shop` | Says the list is ready |
 | `done` | After the shop: saves the list to History and clears it |
