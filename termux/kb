@@ -70,6 +70,10 @@ case "${1:-help}" in
     was_running=0; running && was_running=1
     old_lock="$(git rev-parse HEAD:package-lock.json 2>/dev/null || true)"
     echo "Getting the latest version from GitHub..."
+    # Code edited by hand on the phone would block the update: put it aside (git stash).
+    if ! git diff --quiet; then
+      git stash push -q -m "kb update $(date +%F)" && echo "Put aside local code edits (see: git stash list)."
+    fi
     git pull --ff-only || { echo "Update failed (see above). Nothing was changed."; exit 1; }
     if [ "$old_lock" != "$(git rev-parse HEAD:package-lock.json)" ]; then npm ci --omit=dev --no-audit --no-fund || exit 1; fi
     # refresh the kb command and boot script in case they changed

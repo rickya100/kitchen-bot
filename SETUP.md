@@ -29,7 +29,7 @@ The bot runs as a *linked device* of a normal WhatsApp account, the same way Wha
 1. On **your own** WhatsApp, create a group called **Kitchen**.
 2. Add your wife and the bot's giffgaff number.
 
-The name matters. The bot looks for a group called "Kitchen" and ignores every other chat. If you rename the group later, change `GROUP_NAME` in the bot's settings to match.
+The name matters. The bot looks for a group called "Kitchen" and ignores every other chat. If you'd rather use a group you already have (ours is **Meal planning**), set `GROUP_NAME` to its exact name with `kb settings`. If you rename the group later, change `GROUP_NAME` to match.
 
 ## 3. Google: a key that lets the bot edit the sheet
 

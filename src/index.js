@@ -100,7 +100,10 @@ async function start() {
         if (env.KITCHEN_GROUP_JID) groupJid = env.KITCHEN_GROUP_JID;
         else if (match) groupJid = match.id;
         if (groupJid) log(`Listening only in "${GROUP_NAME}" (${groupJid}).`);
-        else log(`Not in a group called "${GROUP_NAME}" yet. Add the bot number to it, then restart.`);
+        else {
+          const names = Object.values(groups).map((g) => `"${g.subject}"`).join(', ') || 'none';
+          log(`Not in a group called "${GROUP_NAME}" yet. Groups I'm in: ${names}. Add the bot to the right group, or set GROUP_NAME in .env (kb settings), then restart.`);
+        }
       } catch (err) {
         log('Could not list groups:', err.message);
       }
