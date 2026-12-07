@@ -5,7 +5,24 @@ Read every item on it. Skip anything crossed out or ticked off.
 Reply with ONLY a JSON array, no other text, like:
 [{"item":"Milk","qty":"2","unit":"pint"},{"item":"Eggs","qty":"","unit":""}]
 Use British spelling for items. Leave qty and unit as "" when the note doesn't give them.
+If the photo shows a recipe or a cookbook page rather than a shopping list, reply with just the word RECIPE.
 If the photo is not a shopping list, reply with [].`;
+
+export const RECIPE_PROMPT = `This photo shows a recipe (often a cookbook page). Read its title, how many it serves and its ingredients.
+Reply with ONLY JSON, no other text, like:
+{"name":"Veggie chilli","serves":"4","ingredients":[{"item":"Red onion","qty":"2","unit":""},{"item":"Chopped tomatoes","qty":"2","unit":"tin"}]}
+item: what you'd buy, British name, no preparation words. qty: a number as text or "". unit: g, kg, ml, l, tbsp, tsp, tin, pack, jar, bunch, clove, or "".
+If there is no recipe in the photo, reply with {"name":"","ingredients":[]}.`;
+
+/** The list prompt's answer when the photo is a recipe: an empty list marked isRecipe. */
+export function parseListOrRecipe(reply) {
+  if (typeof reply === 'string' && /^\W*RECIPE\W*$/i.test(reply.trim())) {
+    const out = [];
+    out.isRecipe = true;
+    return out;
+  }
+  return parseListReply(reply);
+}
 
 /** Pull the JSON array out of a model reply, tolerating code fences and chatter. */
 export function parseListReply(reply) {

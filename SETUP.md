@@ -154,10 +154,21 @@ In the Kitchen group:
 | `list` | Shows the numbered list |
 | `recipes` | Shows recipe IDs from the sheet |
 | `recipes with tofu` | Lists recipes that use an ingredient (also `tofu recipes`, `recipes tofu`, `recipes with tofu and rice`). Never changes the list |
-| `this week R003 R007` | Adds those recipes' ingredients (names work too: `this week chilli`) |
+| `this week R003 R007` | Adds those recipes' ingredients (names work too: `this week chilli`). Pantry items are left out |
+| `plan this week` (or `plan 3 dinners`, `suggest some dinners`) | Suggests dinners from your recipes, avoiding ones from the last three weeks. Reply **yes** to put them on the This Week tab and add the ingredients, `swap 2` for another, `drop 3` to skip a night, or `no` |
+| `week` | Shows this week's dinners |
+| `what's for dinner Thursday?` (or `tonight`, `tomorrow`) | Says what's planned |
+| `usuals` | Adds the ticked items from the Staples tab, if they aren't on the list already |
+| `pantry`, `pantry add rice`, `pantry remove rice` | Things you always have in (the **Pantry** tab; starts with salt, black pepper, olive oil, vegetable oil, water). Recipes never add these to the list |
+| *(a recipe link)* | "Found Veggie chilli (serves 4): 1. … Save it?" Reply **yes** to save it as the next recipe ID, or fix it first: `3 garlic`, `drop 2`, `also lemon`, `call it Mum's chilli`, `no` |
+| *(cookbook photo with the caption "recipe")* | The same, from the photo |
 | `shop` | Says the list is ready |
 | `done` | After the shop: saves the list to History and clears it |
 | `help` | Shows the commands |
+
+**Plain English:** you don't have to use the exact words. Basil also understands things like "we're out of eggs", "can you take the cheese off", "any ideas for dinners this week?" or "what are we having tomorrow?". It uses a free Cloudflare text model for anything that isn't one of the commands above, and stays quiet when you two are just chatting. Say "Basil" in a message to make sure it answers. If it ever gets something wrong, the commands above always work. To switch plain English off, put `TEXT_AI=off` in the settings.
+
+**Sunday nudge:** every Sunday at 10am Basil posts how many things are on the list and asks if you're ready to shop. Change the time with `NUDGE=sat 18:30` in the settings, or `NUDGE=off`.
 
 Anything else you two say in the group is ignored.
 
@@ -200,7 +211,7 @@ The bot restarts by itself if it crashes or loses Wi-Fi, and starts by itself wh
 | Thing | Cost | Notes |
 |---|---|---|
 | Samsung A12 | One-off, about £30 to £40 used | Charging a phone 24/7 is a few pence a month of electricity |
-| Cloudflare Workers AI | £0 | 10,000 neurons a day on the free plan, and no overage charges on the free plan |
+| Cloudflare Workers AI | £0 | 10,000 neurons a day on the free plan, and no overage charges on the free plan. A photo uses under 100, a plain-English message about 30, a recipe link about 300 |
 | Google Sheets API | £0 | |
 | giffgaff | Your first top-up | Plus keeping the number active |
 

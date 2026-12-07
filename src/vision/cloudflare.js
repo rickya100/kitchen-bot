@@ -5,7 +5,8 @@
 // REST API, so nothing to deploy on Cloudflare: just an account ID and an API token
 // with the "Workers AI" read permission.
 
-import { LIST_PROMPT, parseListReply, dataUrl } from './prompt.js';
+import { LIST_PROMPT, RECIPE_PROMPT, parseListOrRecipe, dataUrl } from './prompt.js';
+import { parseJsonReply } from '../ai.js';
 
 export class CloudflareVision {
   constructor({ accountId, apiToken, model = '@cf/meta/llama-3.2-11b-vision-instruct' }) {
@@ -34,9 +35,18 @@ export class CloudflareVision {
   }
 
   async readList(buffer, mimeType) {
+    return parseListOrRecipe(await this.ask(LIST_PROMPT, buffer, mimeType));
+  }
+
+  /** A cookbook photo -> { name, serves, ingredients } (raw; the bot tidies it). */
+  async readRecipe(buffer, mimeType) {
+    return parseJsonReply(await this.ask(RECIPE_PROMPT, buffer, mimeType, 1500));
+  }
+
+  async ask(prompt, buffer, mimeType, maxTokens = 800) {
     const body = /llama-3\.2-11b-vision/.test(this.model)
-      ? { prompt: LIST_PROMPT, image: Array.from(buffer), max_tokens: 800, temperature: 0.1 }
-      : this.messagesBody(buffer, mimeType);
+      ? { prompt, image: Array.from(buffer), max_tokens: maxTokens, temperature: 0.1 }
+      : this.messagesBody(prompt, buffer, mimeType, maxTokens);
     let result;
     try {
       result = await this.run(body);
@@ -50,7 +60,7 @@ export class CloudflareVision {
         throw err;
       }
     }
-    return parseListReply(result?.response ?? result?.choices?.[0]?.message?.content);
+    return result?.response ?? result?.choices?.[0]?.message?.content;
   }
 
   /** Cheap test that the account ID, token and model work (no photo needed). */
@@ -63,18 +73,18 @@ export class CloudflareVision {
     }
   }
 
-  messagesBody(buffer, mimeType) {
+  messagesBody(prompt, buffer, mimeType, maxTokens) {
     return {
       messages: [
         {
           role: 'user',
           content: [
-            { type: 'text', text: LIST_PROMPT },
+            { type: 'text', text: prompt },
             { type: 'image_url', image_url: { url: dataUrl(buffer, mimeType) } },
           ],
         },
       ],
-      max_tokens: 800,
+      max_tokens: maxTokens,
       temperature: 0.1,
     };
   }

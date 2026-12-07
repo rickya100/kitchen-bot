@@ -2,7 +2,8 @@
 // Google Gemini's OpenAI endpoint, OpenRouter, a local Ollama, and so on.
 // Set VISION_BASE_URL, VISION_API_KEY and VISION_MODEL.
 
-import { LIST_PROMPT, parseListReply, dataUrl } from './prompt.js';
+import { LIST_PROMPT, RECIPE_PROMPT, parseListOrRecipe, dataUrl } from './prompt.js';
+import { parseJsonReply } from '../ai.js';
 
 export class OpenAICompatibleVision {
   constructor({ baseUrl, apiKey, model }) {
@@ -13,18 +14,26 @@ export class OpenAICompatibleVision {
   }
 
   async readList(buffer, mimeType) {
+    return parseListOrRecipe(await this.ask(LIST_PROMPT, buffer, mimeType));
+  }
+
+  async readRecipe(buffer, mimeType) {
+    return parseJsonReply(await this.ask(RECIPE_PROMPT, buffer, mimeType, 1500));
+  }
+
+  async ask(prompt, buffer, mimeType, maxTokens = 800) {
     const res = await fetch(this.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(this.key ? { Authorization: `Bearer ${this.key}` } : {}) },
       body: JSON.stringify({
         model: this.model,
         temperature: 0.1,
-        max_tokens: 800,
+        max_tokens: maxTokens,
         messages: [
           {
             role: 'user',
             content: [
-              { type: 'text', text: LIST_PROMPT },
+              { type: 'text', text: prompt },
               { type: 'image_url', image_url: { url: dataUrl(buffer, mimeType) } },
             ],
           },
@@ -34,6 +43,6 @@ export class OpenAICompatibleVision {
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-    return parseListReply(json.choices?.[0]?.message?.content);
+    return json.choices?.[0]?.message?.content;
   }
 }

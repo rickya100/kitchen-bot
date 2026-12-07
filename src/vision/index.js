@@ -12,7 +12,7 @@ export function makeVision(env = process.env) {
     case 'openai':
       return new OpenAICompatibleVision({ baseUrl: env.VISION_BASE_URL, apiKey: env.VISION_API_KEY, model: env.VISION_MODEL });
     case 'none':
-      return { readList: async () => { throw new Error('photo reading is switched off'); } };
+      { const off = async () => { throw new Error('photo reading is switched off'); }; return { readList: off, readRecipe: off }; }
     default:
       throw new Error(`Unknown VISION_PROVIDER "${provider}" (use cloudflare, openai or none)`);
   }
