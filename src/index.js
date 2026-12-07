@@ -9,7 +9,7 @@
 //   2 = settings missing, 3 = logged out by WhatsApp (both need a person),
 //   anything else = restart.
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import makeWASocket, {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
@@ -23,6 +23,8 @@ import qrcode from 'qrcode-terminal';
 import { KitchenBot } from './commands.js';
 import { SheetStore } from './sheet.js';
 import { makeVision } from './vision/index.js';
+import { makeText } from './ai.js';
+import { nudgeDue, parseNudge } from './nudge.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -44,7 +46,9 @@ for (const k of ['SHEET_ID', 'GOOGLE_APPLICATION_CREDENTIALS']) {
 
 const store = new SheetStore({ spreadsheetId: env.SHEET_ID, keyFile: env.GOOGLE_APPLICATION_CREDENTIALS });
 const vision = makeVision(env);
-const bot = new KitchenBot({ store, vision, shopperName: env.SHOPPER_NAME || 'Rich' });
+const ai = makeText(env);
+const bot = new KitchenBot({ store, vision, ai, shopperName: env.SHOPPER_NAME || 'Rich', log });
+log(ai ? `Plain English on (${ai.model}).` : 'Plain English off: fixed commands only.');
 
 const title = await store.init();
 log(`Sheet OK: "${title}" (Next Shop and History tabs ready)`);
@@ -53,6 +57,7 @@ let groupJid = env.KITCHEN_GROUP_JID || null;
 const sent = new Map(); // recent outgoing messages, for WhatsApp's retry requests
 let pairingRequested = false;
 let retries = 0;
+let currentSock = null;
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -69,6 +74,7 @@ async function start() {
     getMessage: async (key) => sent.get(key.id),
   });
 
+  currentSock = sock;
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
@@ -202,6 +208,29 @@ async function reply(sock, msg, text) {
     if (sent.size > 200) sent.delete(sent.keys().next().value);
   }
 }
+
+// ---- Sunday nudge -----------------------------------------------------------
+// NUDGE=sun 10:00 (default), NUDGE=off to stop it. The last one sent is kept in
+// run/nudge-last so a restart doesn't send it twice.
+const NUDGE = parseNudge(env.NUDGE);
+const NUDGE_FILE = new URL('../run/nudge-last', import.meta.url);
+async function maybeNudge() {
+  if (!NUDGE || !groupJid || !currentSock?.user || PAIR) return;
+  let last = '';
+  try { last = readFileSync(NUDGE_FILE, 'utf8').trim(); } catch {}
+  const due = nudgeDue(NUDGE, new Date(), last);
+  if (!due) return;
+  try {
+    mkdirSync(new URL('../run/', import.meta.url), { recursive: true });
+    writeFileSync(NUDGE_FILE, due);
+    const text = await bot.nudge();
+    await currentSock.sendMessage(groupJid, { text });
+    log('Sent the weekly nudge.');
+  } catch (err) {
+    log('Weekly nudge failed:', err.message);
+  }
+}
+if (NUDGE) setInterval(() => maybeNudge().catch(() => {}), 60_000);
 
 process.on('unhandledRejection', (e) => log('Unhandled:', e?.stack || e));
 start();

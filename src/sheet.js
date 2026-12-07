@@ -2,7 +2,10 @@
 // (Editor). Owns two tabs, created on first run if missing:
 //   Next Shop: Item | Qty | Unit | From | Added by | Added at
 //   History:   Shopped | Item | Qty | Unit | From | Added by
-// Reads the existing Recipes and Ingredients tabs.
+//   Pantry:    Item   (things always in the cupboard, skipped from recipes)
+// Reads the Recipes, Ingredients, This Week and Staples tabs, and writes only
+// their plain-value columns (never a formula column) when saving a recipe or a
+// week's plan.
 
 import { readFileSync } from 'node:fs';
 import { sheets as sheetsApi, auth as gauth } from '@googleapis/sheets';
@@ -11,6 +14,9 @@ const NEXT = 'Next Shop';
 const HIST = 'History';
 const NEXT_HEADERS = ['Item', 'Qty', 'Unit', 'From', 'Added by', 'Added at'];
 const HIST_HEADERS = ['Shopped', 'Item', 'Qty', 'Unit', 'From', 'Added by'];
+const PANTRY = 'Pantry';
+// Things nearly every kitchen has in; the household can change the tab.
+const PANTRY_SEED = ['Salt', 'Black pepper', 'Olive oil', 'Vegetable oil', 'Water'];
 
 const q = (tab) => `'${tab.replace(/'/g, "''")}'`;
 
@@ -30,7 +36,8 @@ export class SheetStore {
     const { data } = await this.api.spreadsheets.get({ spreadsheetId: this.id, fields: 'properties.title,sheets.properties.title' });
     const titles = data.sheets.map((s) => s.properties.title);
     const requests = [];
-    for (const t of [NEXT, HIST]) if (!titles.includes(t)) requests.push({ addSheet: { properties: { title: t, gridProperties: { frozenRowCount: 1 } } } });
+    for (const t of [NEXT, HIST, PANTRY]) if (!titles.includes(t)) requests.push({ addSheet: { properties: { title: t, gridProperties: { frozenRowCount: 1 } } } });
+    const newPantry = !titles.includes(PANTRY);
     if (requests.length) {
       await this.api.spreadsheets.batchUpdate({ spreadsheetId: this.id, requestBody: { requests } });
     }
@@ -41,6 +48,8 @@ export class SheetStore {
         data: [
           { range: `${q(NEXT)}!A1:F1`, values: [NEXT_HEADERS] },
           { range: `${q(HIST)}!A1:F1`, values: [HIST_HEADERS] },
+          { range: `${q(PANTRY)}!A1`, values: [['Item (always in, so never added from recipes)']] },
+          ...(newPantry ? [{ range: `${q(PANTRY)}!A2`, values: PANTRY_SEED.map((x) => [x]) }] : []),
         ],
       },
     });
@@ -90,5 +99,88 @@ export class SheetStore {
     return rows
       .filter((r) => r[0] && r[2])
       .map(([recipeId, , ingredient, qty = '', unit = '']) => ({ recipeId: String(recipeId).trim(), ingredient, qty: String(qty), unit: unit === 'each' ? '' : unit }));
+  }
+
+  /** Recipe IDs on recent History rows, e.g. for "don't suggest last week's dinners". */
+  async getHistory() {
+    const rows = await this.get(`${q(HIST)}!A2:F`);
+    return rows.filter((r) => r[1]).map(([when = '', item, qty = '', unit = '', source = '', by = '']) => ({ when, item, qty: String(qty), unit, source, by }));
+  }
+
+  // ---- This Week: A day, B recipe ID (C, E, F are formulas) -----------------
+
+  async getWeek() {
+    const rows = await this.get(`'This Week'!A2:C8`);
+    return rows.filter((r) => r[0]).map(([day, id = '', name = '']) => ({ day: String(day).trim(), id: String(id).trim(), name }));
+  }
+
+  /** ids: one recipe ID (or '') per row of the week, Mon..Sun. Only column B is written. */
+  async setWeek(ids) {
+    await this.api.spreadsheets.values.update({
+      spreadsheetId: this.id,
+      range: `'This Week'!B2:B${1 + ids.length}`,
+      valueInputOption: 'RAW',
+      requestBody: { values: ids.map((x) => [x || '']) },
+    });
+  }
+
+  // ---- Pantry ---------------------------------------------------------------
+
+  async getPantry() {
+    const rows = await this.get(`${q(PANTRY)}!A2:A`);
+    return rows.map((r) => String(r[0] || '').trim()).filter(Boolean);
+  }
+
+  async savePantry(items) {
+    await this.api.spreadsheets.values.clear({ spreadsheetId: this.id, range: `${q(PANTRY)}!A2:A` });
+    if (!items.length) return;
+    await this.api.spreadsheets.values.update({
+      spreadsheetId: this.id,
+      range: `${q(PANTRY)}!A2`,
+      valueInputOption: 'RAW',
+      requestBody: { values: items.map((x) => [x]) },
+    });
+  }
+
+  // ---- Staples (usual buys): A item, B qty, C unit, F "add this week?" tick --
+
+  async getStaples() {
+    const rows = await this.get('Staples!A2:F');
+    return rows
+      .filter((r) => r[0] && String(r[0]).trim())
+      .map(([item, qty = '', unit = '', , , ticked]) => ({ item: String(item).trim(), qty: String(qty), unit: unit === 'each' ? '' : unit, ticked: ticked === true || String(ticked).toUpperCase() === 'TRUE' }));
+  }
+
+  // ---- Saving a new recipe ----------------------------------------------------
+
+  /**
+   * Adds a recipe to Recipes (A ID, B name, C serves, E link) and its
+   * ingredients to Ingredients (A ID, C ingredient, D qty, E unit). Column B of
+   * Ingredients and the other grey columns are ARRAYFORMULAs, so they're left
+   * empty. Returns the new ID (R006 after R005).
+   */
+  async addRecipe({ name, serves = '', link = '', ingredients }) {
+    const [ids, ingA] = await Promise.all([this.get('Recipes!A2:A'), this.get('Ingredients!A:A')]);
+    const max = ids.map((r) => Number(String(r[0] || '').replace(/^R/i, ''))).filter((n) => Number.isFinite(n)).reduce((a, b) => Math.max(a, b), 0);
+    const id = 'R' + String(max + 1).padStart(3, '0');
+    const recipeRow = ids.length + 2;
+    const ingRow = Math.max(ingA.length + 1, 2);
+    const num = (x) => (x !== '' && !isNaN(x) ? Number(x) : x);
+    await this.api.spreadsheets.values.batchUpdate({
+      spreadsheetId: this.id,
+      requestBody: {
+        valueInputOption: 'RAW',
+        data: [
+          { range: `Recipes!A${recipeRow}:C${recipeRow}`, values: [[id, name, num(serves)]] },
+          { range: `Recipes!E${recipeRow}`, values: [[link]] },
+          { range: `Ingredients!A${ingRow}:A${ingRow + ingredients.length - 1}`, values: ingredients.map(() => [id]) },
+          {
+            range: `Ingredients!C${ingRow}:E${ingRow + ingredients.length - 1}`,
+            values: ingredients.map((i) => [i.item, num(i.qty), i.unit || (i.qty ? 'each' : '')]),
+          },
+        ],
+      },
+    });
+    return id;
   }
 }

@@ -25,13 +25,35 @@ class FakeStore {
   async archive(l, when) { this.history.push(...l.map((r) => ({ ...r, when }))); }
   async getRecipes() { return this.recipes; }
   async getIngredients() { return this.ingredients; }
+  week = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((day) => ({ day, id: '', name: '' }));
+  pantry = ['Salt', 'Black pepper', 'Olive oil'];
+  staples = [{ item: 'Milk', qty: '2', unit: 'l', ticked: true }, { item: 'Bread', qty: '1', unit: '', ticked: true }, { item: 'Eggs', qty: '6', unit: '', ticked: false }];
+  saved = [];
+  async getWeek() { return this.week.map((w) => ({ ...w })); }
+  async setWeek(ids) { ids.forEach((id, i) => { this.week[i].id = id; this.week[i].name = this.recipes.find((r) => r.id === id)?.name || ''; }); }
+  async getPantry() { return this.pantry.slice(); }
+  async savePantry(p) { this.pantry = p.slice(); }
+  async getStaples() { return this.staples; }
+  async getHistory() { return this.history.map((h) => ({ ...h, source: h.source || '' })); }
+  async addRecipe(r) { this.saved.push(r); return 'R006'; }
 }
 
-const mk = (visionItems = []) => {
+const mk = (visionItems = [], { ai = null, rand = () => 0, recipe = null } = {}) => {
   const store = new FakeStore();
-  const bot = new KitchenBot({ store, vision: { readList: async () => visionItems.map((x) => ({ ...x })) } });
+  const vision = {
+    readList: async () => {
+      const out = visionItems.map((x) => ({ ...x }));
+      if (recipe) out.isRecipe = true;
+      return out;
+    },
+    readRecipe: async () => recipe,
+  };
+  const bot = new KitchenBot({ store, vision, ai, rand, now: () => new Date('2026-12-07T19:00:00Z') });
   return { store, bot };
 };
+
+/** A fake text model that answers from a table of message -> intent. */
+const fakeAI = (table) => ({ calls: 0, async json(system, user) { this.calls++; if (table[user] instanceof Error) throw table[user]; return table[user] || { action: 'none' }; } });
 
 test('parseItem handles quantities and units', () => {
   assert.deepEqual(parseItem('2 milk'), { item: 'Milk', qty: '2', unit: '' });
@@ -177,4 +199,206 @@ test('add strips "to the list"', async () => {
   const { store, bot } = mk();
   await bot.handleText('Add porridge to the list', 'Alexandra');
   assert.equal(store.list[0].item, 'Porridge');
+});
+
+// ---- New features ------------------------------------------------------------
+
+import { normalise, dayName } from '../src/understand.js';
+import { inPantry, pickDinners, recentRecipeIds } from '../src/plan.js';
+import { findJsonLdRecipe, fromJsonLd, parseIngredientLine, findUrl, cleanRecipe } from '../src/recipe.js';
+import { parseNudge, nudgeDue } from '../src/nudge.js';
+import { parseJsonReply } from '../src/ai.js';
+import { parseListOrRecipe } from '../src/vision/prompt.js';
+
+test('plain English goes to the text model only when no command matches', async () => {
+  const ai = fakeAI({
+    "we're out of eggs": { action: 'add', items: [{ item: 'eggs', qty: '', unit: '' }] },
+    'what time are you home?': { action: 'none' },
+    'Basil can you sing': { action: 'none' },
+    'we got the cheese': { action: 'remove', items: ['cheese'] },
+  });
+  const { store, bot } = mk([], { ai });
+  assert.match(await bot.handleText("we're out of eggs", 'Alexandra'), /Added: Eggs/);
+  assert.equal(store.list[0].by, 'Alexandra');
+  assert.equal(await bot.handleText('what time are you home?', 'Rich'), null);
+  assert.match(await bot.handleText('Basil can you sing', 'Rich'), /didn't catch that/);
+  await bot.handleText('list', 'Rich');
+  assert.equal(ai.calls, 3, 'fixed commands never call the model');
+});
+
+test('model failure: quiet unless Basil was named', async () => {
+  const ai = fakeAI({ 'hmm': new Error('quota'), 'basil hmm': new Error('quota') });
+  const { bot } = mk([], { ai });
+  assert.equal(await bot.handleText('hmm', 'Rich'), null);
+  assert.match(await bot.handleText('Basil, hmm', 'Rich'), /offline/);
+});
+
+test('plain-English "done" asks before clearing', async () => {
+  const ai = fakeAI({ "we've done the shop": { action: 'done' }, 'go on then': { action: 'yes' } });
+  const { store, bot } = mk([], { ai });
+  await bot.handleText('add milk', 'Rich');
+  assert.match(await bot.handleText("we've done the shop", 'Rich'), /Shall I clear the list \(1 item\)/);
+  assert.equal(store.list.length, 1);
+  assert.match(await bot.handleText('go on then', 'Rich'), /saved to History/);
+  assert.equal(store.list.length, 0);
+});
+
+test('normalise keeps the model to known actions', () => {
+  assert.deepEqual(normalise({ action: 'rm -rf' }), { action: 'none' });
+  assert.deepEqual(normalise({ action: 'add', items: [] }), { action: 'none' });
+  assert.deepEqual(normalise({ action: 'add', items: ['oat milk'] }), { action: 'add', items: [{ item: 'Oat milk', qty: '', unit: '' }] });
+  assert.deepEqual(normalise({ action: 'plan', nights: 40 }), { action: 'plan', nights: undefined });
+  assert.deepEqual(normalise({ action: 'search' }), { action: 'recipes' });
+  assert.deepEqual(parseJsonReply('```json\n{"action":"list"}\n```'), { action: 'list' });
+});
+
+test('dayName', () => {
+  const sun = new Date('2026-12-06T12:00:00Z'); // a Sunday
+  assert.equal(dayName('today', sun), 'Sun');
+  assert.equal(dayName('tomorrow', sun), 'Mon');
+  assert.equal(dayName('Thursday', sun), 'Thu');
+  assert.equal(dayName('blah', sun), null);
+});
+
+test('plan this week: suggest, swap, accept', async () => {
+  const { store, bot } = mk();
+  const r = await bot.handleText('plan this week', 'Alexandra');
+  assert.match(r, /Dinner ideas for the week:\n1\. Mon: /);
+  assert.equal((r.match(/^\d\. /gm) || []).length, 4, 'only 4 recipes in the sheet');
+  assert.match(r, /Only 4 recipes/);
+  assert.match(await bot.handleText('drop 4', 'Rich'), /Now:\n1\. Mon/);
+  assert.match(await bot.handleText('swap 1', 'Rich'), /1\. Mon: /);
+  const done = await bot.handleText('yes', 'Rich');
+  assert.match(done, /This week: Mon /);
+  assert.equal(store.week.filter((w) => w.id).length, 3);
+  assert.ok(store.list.length > 0);
+  assert.match(await bot.handleText("what's for dinner Tuesday?", 'Rich'), /Dinner on Tuesday: .+ \(R00\d\)/);
+  assert.match(await bot.handleText("what's for dinner sunday?", 'Rich'), /Nothing is planned for Sunday/);
+  assert.match(await bot.handleText('week', 'Rich'), /This week:\nMon: .+\n.*\n.*\nThu: -/);
+});
+
+test('plan regexes do not catch ordinary chat', async () => {
+  const { bot } = mk();
+  for (const t of ['pick', 'suggest', 'plan to be home at 6', 'planning is hard']) assert.equal(await bot.handleText(t, 'Rich'), null, t);
+  assert.match(await bot.handleText('suggest some dinners', 'Rich'), /Dinner ideas/);
+  await bot.handleText('no', 'Rich');
+  assert.match(await bot.handleText('plan 3 dinners', 'Rich'), /3\. Wed/);
+});
+
+test('pickDinners avoids recent recipes and repeats', () => {
+  const recipes = ['R001', 'R002', 'R003', 'R004'].map((id) => ({ id, name: id }));
+  const recent = recentRecipeIds({
+    week: [{ id: 'R001' }], list: [{ source: 'R002, text' }],
+    history: [{ when: '01/12/2026, 10:00', source: 'R003' }, { when: '01/01/2026, 10:00', source: 'R004' }],
+    now: new Date('2026-12-07T12:00:00Z'),
+  });
+  assert.deepEqual([...recent].sort(), ['R001', 'R002', 'R003']);
+  assert.equal(pickDinners(recipes, recent, 1)[0].id, 'R004');
+  assert.equal(new Set(pickDinners(recipes, recent, 4).map((r) => r.id)).size, 4);
+});
+
+test('pantry items are left out of recipes', async () => {
+  const { store, bot } = mk();
+  store.ingredients.push({ recipeId: 'R001', ingredient: 'Extra virgin olive oil', qty: '2', unit: 'tbsp' }, { recipeId: 'R001', ingredient: 'Salt and pepper', qty: '', unit: '' });
+  const r = await bot.handleText('this week R001', 'Rich');
+  assert.match(r, /Left out \(always in\): Extra virgin olive oil, Salt and pepper/);
+  assert.ok(!store.list.some((x) => /oil|salt/i.test(x.item)));
+  assert.match(await bot.handleText('pantry', 'Rich'), /Salt, Black pepper, Olive oil/);
+  assert.match(await bot.handleText('pantry add rice, olive oil', 'Rich'), /always have Rice\./);
+  assert.match(await bot.handleText('pantry remove olive oil', 'Rich'), /Removed Olive oil/);
+  assert.deepEqual(store.pantry, ['Salt', 'Black pepper', 'Rice']);
+});
+
+test('inPantry', () => {
+  const p = ['Salt', 'Black pepper', 'Olive oil', 'Water'];
+  assert.ok(inPantry('Sea salt', p));
+  assert.ok(inPantry('Boiling water', p));
+  assert.ok(inPantry('Salt & pepper', p));
+  assert.ok(!inPantry('Red pepper', p));
+  assert.ok(!inPantry('Pepper', p));
+  assert.ok(!inPantry('Salted butter', p));
+});
+
+test('usuals adds ticked staples not already on the list', async () => {
+  const { store, bot } = mk();
+  await bot.handleText('add bread', 'Rich');
+  assert.match(await bot.handleText('add the usuals', 'Rich'), /Added: Milk \(2l\)\./);
+  assert.equal(store.list.length, 2);
+  assert.match(await bot.handleText('usuals', 'Rich'), /already on the list/);
+});
+
+test('recipe from a cookbook photo: edit, rename, save', async () => {
+  const recipe = { name: 'Chickpea curry', serves: '4', ingredients: [{ item: 'Chickpeas', qty: '2', unit: 'tin' }, { item: 'onion', qty: '1' }, 'Coconut milk'] };
+  const { store, bot } = mk([], { recipe });
+  const r = await bot.handleImage(Buffer.from('x'), 'image/jpeg', '', 'Alexandra');
+  assert.match(r, /Found \*Chickpea curry\* \(serves 4\):\n1\. Chickpeas \(2 tin\)\n2\. Onion \(1\)\n3\. Coconut milk/);
+  assert.match(await bot.handleText('call it Easy chickpea curry', 'Rich'), /\*Easy chickpea curry\*/);
+  assert.match(await bot.handleText('drop 3', 'Rich'), /1\. Chickpeas/);
+  assert.match(await bot.handleText('yes', 'Rich'), /Saved as R006 Easy chickpea curry \(2 ingredients\)/);
+  assert.equal(store.saved[0].ingredients.length, 2);
+  assert.equal(store.list.length, 0, 'saving a recipe does not touch the list');
+});
+
+test('a list photo still works with the RECIPE prompt change', () => {
+  assert.equal(parseListOrRecipe('RECIPE').isRecipe, true);
+  assert.equal(parseListOrRecipe(' "Recipe." ').isRecipe, true);
+  assert.deepEqual(parseListOrRecipe('[{"item":"Milk"}]'), [{ item: 'Milk', qty: '', unit: '' }]);
+});
+
+test('recipe pages: JSON-LD and ingredient lines', () => {
+  const html = `<html><head><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebPage"},{"@type":["Recipe"],"name":"Veggie chilli &amp; rice","recipeYield":"Serves 4","recipeIngredient":["1 tbsp olive oil","2 red onions, finely chopped","2 x 400g tins kidney beans","½ tsp chilli powder","1½ kg potatoes","salt and pepper"]}]}</script></head></html>`;
+  const r = fromJsonLd(findJsonLdRecipe(html));
+  assert.equal(r.name, 'Veggie chilli & rice');
+  assert.equal(r.serves, '4');
+  assert.equal(r.lines.length, 6);
+  assert.deepEqual(parseIngredientLine('1 tbsp olive oil'), { item: 'Olive oil', qty: '1', unit: 'tbsp' });
+  assert.deepEqual(parseIngredientLine('2 red onions, finely chopped'), { item: 'Red onions', qty: '2', unit: '' });
+  assert.deepEqual(parseIngredientLine('½ tsp chilli powder'), { item: 'Chilli powder', qty: '0.5', unit: 'tsp' });
+  assert.deepEqual(parseIngredientLine('1½ kg potatoes'), { item: 'Potatoes', qty: '1.5', unit: 'kg' });
+  assert.equal(findJsonLdRecipe('<p>no recipe</p>'), null);
+  assert.equal(findUrl('try this https://www.bbcgoodfood.com/recipes/chilli.'), 'https://www.bbcgoodfood.com/recipes/chilli');
+  assert.equal(cleanRecipe({ ingredients: ['2 tins tomatoes'] }).ingredients[0].unit, 'tin');
+});
+
+test('a link that is not a recipe stays quiet unless it asked', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html><title>News</title><p>hello</p></html>', { headers: { 'content-type': 'text/html' } });
+  try {
+    const { bot } = mk();
+    assert.equal(await bot.handleText('lol look https://example.com/news', 'Rich'), null);
+    assert.match(await bot.handleText('https://example.com/news', 'Rich'), /couldn't get a recipe/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a recipe link offers the recipe', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<script type="application/ld+json">{"@type":"Recipe","name":"Pancakes","recipeYield":["8"],"recipeIngredient":["100g plain flour","2 eggs","300ml milk"]}</script>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  try {
+    const { bot, store } = mk();
+    const r = await bot.handleText('ooh https://www.bbcgoodfood.com/recipes/pancakes', 'Alexandra');
+    assert.match(r, /Found \*Pancakes\* \(serves 8\):\n1\. Plain flour \(100g\)\n2\. Eggs \(2\)\n3\. Milk \(300ml\)/);
+    await bot.handleText('yes', 'Rich');
+    assert.equal(store.saved[0].link, 'https://www.bbcgoodfood.com/recipes/pancakes');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Sunday nudge timing and text', async () => {
+  const cfg = parseNudge(undefined);
+  assert.deepEqual(cfg, { day: 0, minutes: 600 });
+  assert.equal(parseNudge('off'), null);
+  assert.deepEqual(parseNudge('Sat 18:30'), { day: 6, minutes: 1110 });
+  assert.equal(nudgeDue(cfg, new Date('2026-12-13T09:59:00Z'), ''), null);
+  assert.equal(nudgeDue(cfg, new Date('2026-12-13T10:00:00Z'), ''), '2026-12-13');
+  assert.equal(nudgeDue(cfg, new Date('2026-12-13T11:30:00Z'), '2026-12-13'), null, 'only once');
+  assert.equal(nudgeDue(cfg, new Date('2026-12-13T13:00:00Z'), ''), null, 'not hours late');
+  assert.equal(nudgeDue(cfg, new Date('2026-12-14T10:00:00Z'), ''), null, 'Monday');
+  assert.equal(nudgeDue(cfg, new Date('2026-06-14T09:05:00Z'), ''), '2026-06-14', 'BST: 10:05 London');
+  const { bot } = mk();
+  assert.match(await bot.nudge(), /list is empty/);
+  await bot.handleText('add milk, eggs', 'Rich');
+  assert.match(await bot.nudge(), /the list has 2 items\. Ready to shop\?/);
 });
