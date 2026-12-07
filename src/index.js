@@ -9,7 +9,7 @@
 //   2 = settings missing, 3 = logged out by WhatsApp (both need a person),
 //   anything else = restart.
 
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import makeWASocket, {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
@@ -141,6 +141,7 @@ async function start() {
     for (const msg of messages) {
       try {
         await handle(sock, msg);
+        if (groupJid && msg.key.remoteJid === groupJid) markBusy();
       } catch (err) {
         log('Error handling message:', err.stack || err.message);
         await reply(sock, msg, 'Sorry, something went wrong on my side. Try again in a minute.').catch(() => {});
@@ -178,6 +179,20 @@ async function handle(sock, msg) {
   if (!text) return;
   const out = await bot.handleText(text, sender);
   if (out) await reply(sock, msg, out);
+}
+
+/**
+ * Tell the phone's auto-update when it's safe to restart: not while people are
+ * chatting in the group, nor while a photo is waiting for "yes".
+ */
+const BUSY_FILE = new URL('../run/busy-until', import.meta.url);
+function markBusy() {
+  try {
+    let until = Date.now() + 15 * 60 * 1000;
+    if (bot.pendingActive()) until = Math.max(until, bot.pending.at + 3 * 60 * 60 * 1000);
+    mkdirSync(new URL('../run/', import.meta.url), { recursive: true });
+    writeFileSync(BUSY_FILE, String(until));
+  } catch {}
 }
 
 async function reply(sock, msg, text) {

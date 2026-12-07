@@ -174,7 +174,7 @@ Open Termux and type `kb` to see the commands:
 | `kb status` | Is it running? Plus the last few lines of the log |
 | `kb logs` | Watch the log live (Ctrl+C to stop; Ctrl is on the extra row of keys) |
 | `kb restart` | Stop and start the bot |
-| `kb update` | Get the latest version from GitHub and restart. Do this when Claude says there's a change |
+| `kb update` | Get the latest version now. Normally not needed: the bot checks GitHub every hour and updates itself once nobody has used it for 15 minutes (set `AUTO_UPDATE_MINUTES` in `kb settings`, 0 = off). If a new version needs new packages, `kb status` says to run `kb update` |
 | `kb pair` | Link WhatsApp again (if it says it was logged out) |
 | `kb check` | Test the Google Sheet and Cloudflare |
 | `kb check photo` | Read the newest photo from the camera, as a test |
