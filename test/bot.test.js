@@ -402,3 +402,84 @@ test('Sunday nudge timing and text', async () => {
   await bot.handleText('add milk, eggs', 'Rich');
   assert.match(await bot.nudge(), /the list has 2 items\. Ready to shop\?/);
 });
+
+const FISH_PIE = { name: 'Easy fish pie', serves: '4', ingredients: [
+  { item: 'Maris Piper potatoes', qty: '1', unit: 'kg' }, { item: 'Milk', qty: '400', unit: 'ml' }, { item: 'Butter', qty: '25', unit: 'g' },
+  { item: 'Plain flour', qty: '25', unit: 'g' }, { item: 'Spring onions', qty: '4', unit: '' }, { item: 'Fish pie mix', qty: '', unit: 'pack' },
+  { item: 'Chives', qty: '0.5', unit: 'pack' }, { item: 'Cheddar', qty: '', unit: 'handful' },
+] };
+
+test('a message right after a recipe edits the recipe, not the shopping list', async () => {
+  const msg = 'Oat milk\nNo flour as well have some\nNo doing onion\nNo chives\nNo cheese as we have it';
+  const ai = fakeAI({
+    [msg]: { action: 'edit', changes: [{ op: 'change', n: 2, item: 'oat milk' }, { op: 'have', n: 4 }, { op: 'drop', n: 5 }, { op: 'drop', n: 7 }, { op: 'have', n: 8 }] },
+  });
+  let system = '';
+  const realJson = ai.json;
+  ai.json = async function (s, u) { system = s; return realJson.call(this, s, u); };
+  const { store, bot } = mk([], { ai, recipe: FISH_PIE });
+  await bot.handleImage(Buffer.from('x'), 'image/jpeg', 'recipe', 'Rich');
+  const r = await bot.handleText(msg, 'Rich');
+  assert.match(system, /4\. Plain flour \(25g\)/, 'the model sees the waiting recipe');
+  assert.match(system, /Rich: \[photo\] recipe/, 'and the recent chat');
+  assert.match(r, /changed Milk → Oat milk/);
+  assert.match(r, /taken out Spring onions and Chives/);
+  assert.match(r, /kept Plain flour and Cheddar in the recipe but you've got them/);
+  assert.match(r, /2\. Oat milk \(400ml\)/);
+  assert.match(r, /4\. Plain flour \(25g\) ✓ got it/);
+  assert.equal(store.list.length, 0, 'nothing went on the shopping list');
+
+  const saved = await bot.handleText('yes', 'Rich');
+  assert.match(saved, /Saved as R006 Easy fish pie \(6 ingredients\)/);
+  assert.match(saved, /leave out Plain flour and Cheddar/);
+  assert.deepEqual(store.saved[0].ingredients.map((i) => i.item), ['Maris Piper potatoes', 'Oat milk', 'Butter', 'Plain flour', 'Fish pie mix', 'Cheddar']);
+
+  store.recipes.push({ id: 'R006', name: 'Easy fish pie' });
+  store.ingredients.push(...store.saved[0].ingredients.map((i) => ({ recipeId: 'R006', ingredient: i.item, qty: i.qty, unit: i.unit })));
+  const cooked = await bot.handleText('yes please', 'Alexandra');
+  assert.match(cooked, /Added 4 ingredients for Easy fish pie/);
+  assert.match(cooked, /Left out \(you've got\): Plain flour, Cheddar/);
+  assert.deepEqual(store.list.map((i) => i.item), ['Maris Piper potatoes', 'Oat milk', 'Butter', 'Fish pie mix']);
+});
+
+test('several simple fixes on separate lines work without the model', async () => {
+  const { store, bot } = mk([], { recipe: FISH_PIE });
+  await bot.handleImage(Buffer.from('x'), 'image/jpeg', 'recipe', 'Rich');
+  const r = await bot.handleText('no chives\ndrop 5\nalso lemon', 'Rich');
+  assert.match(r, /taken out Spring onions and Chives/);
+  assert.match(r, /7\. Lemon/);
+  assert.match(await bot.handleText('no thanks', 'Rich'), /won't save/);
+  assert.equal(store.saved.length, 0);
+});
+
+test('edit and save in one go; saying no to the list keeps it saved', async () => {
+  const ai = fakeAI({ 'oat milk instead and save it': { action: 'edit', changes: [{ op: 'change', n: 2, item: 'Oat milk' }], then: 'yes' } });
+  const { store, bot } = mk([], { ai, recipe: FISH_PIE });
+  await bot.handleImage(Buffer.from('x'), 'image/jpeg', 'recipe', 'Rich');
+  assert.match(await bot.handleText('oat milk instead and save it', 'Rich'), /Saved as R006/);
+  assert.equal(store.saved[0].ingredients[1].item, 'Oat milk');
+  assert.match(await bot.handleText('no', 'Rich'), /saved for another time\. Say "this week R006"/);
+  assert.equal(store.list.length, 0);
+});
+
+test('plain-English plan edits', async () => {
+  const ai = fakeAI({ "let's have the chilli on Tuesday instead and drop Wednesday": { action: 'edit', changes: [{ op: 'swap', n: 2, recipe: 'chilli' }, { op: 'drop', n: 3 }] } });
+  const { bot } = mk([], { ai });
+  await bot.handleText('plan 4', 'Rich');
+  const r = await bot.handleText("let's have the chilli on Tuesday instead and drop Wednesday", 'Rich');
+  assert.match(r, /2\. Tue: Veggie chilli/);
+  assert.doesNotMatch(r, /4\. Thu/);
+});
+
+test('Basil answers chat only when talked to', async () => {
+  const ai = fakeAI({ 'how long do jacket potatoes take?': { action: 'chat', reply: 'About an hour at 200C.' } });
+  const { bot } = mk([], { ai });
+  assert.equal(await bot.handleText('how long do jacket potatoes take?', 'Rich'), null);
+  assert.equal(await bot.handleText('how long do jacket potatoes take?', 'Rich', { toBasil: true }), 'About an hour at 200C.');
+});
+
+test('normalise checks edit changes', () => {
+  assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'drop', n: '3' }, { op: 'explode' }, { op: 'drop' }] }), { action: 'edit', changes: [{ op: 'drop', n: 3 }] });
+  assert.deepEqual(normalise({ action: 'edit', changes: [] }), { action: 'none' });
+  assert.deepEqual(normalise({ action: 'chat' }), { action: 'none' });
+});

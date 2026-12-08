@@ -35,7 +35,10 @@ const QUESTIONS = {
   plan: 'Shall I use these dinners for the week?',
   recipe: 'Shall I save this recipe?',
   done: 'Shall I clear the shopping list?',
+  cook: "Shall I put the recipe's ingredients on the shopping list?",
 };
+
+const RECENT_MAX = 8; // group messages kept for context when asking the text model
 
 const YES = /^(y|yes|yep|yeah|yup|ok|okay|correct|right|perfect|spot on|go for it|go ahead|do it|sounds good|lovely|great|please do|yes please|👍|✅)[.!]*$/i;
 const NO = /^(n|no|nope|cancel|ignore( it)?|scrap( it| that)?|forget it|no thanks|nah)[.!]*$/i;
@@ -59,7 +62,8 @@ export class KitchenBot {
     this.now = now;
     this.rand = rand;
     this.log = log;
-    this.pending = null; // { kind: photo|recipe|plan|done, items, by, at, ... }
+    this.pending = null; // { kind: photo|recipe|plan|done|cook, items, by, at, ... }
+    this.recent = []; // the last few group messages (both people and Basil), for context
     this.queue = Promise.resolve();
   }
 
@@ -74,20 +78,44 @@ export class KitchenBot {
     return this.now().toLocaleString('en-GB', { timeZone: 'Europe/London', dateStyle: 'short', timeStyle: 'short' });
   }
 
-  handleText(text, sender) {
-    return this.serial(() => this._handleText(text, sender));
+  /**
+   * @param {string} text
+   * @param {string} sender
+   * @param {object} [opts]
+   * @param {boolean} [opts.toBasil] - the message is a WhatsApp reply to one of Basil's messages
+   */
+  handleText(text, sender, opts = {}) {
+    return this.serial(async () => {
+      const recent = this.recent.slice();
+      this.remember(sender, text);
+      return this.remembered(await this._handleText(text, sender, { ...opts, recent }));
+    });
   }
 
   handleImage(buffer, mimeType, caption, sender) {
-    return this.serial(() => this._handleImage(buffer, mimeType, caption, sender));
+    return this.serial(async () => {
+      this.remember(sender, `[photo]${caption ? ' ' + caption : ''}`);
+      return this.remembered(await this._handleImage(buffer, mimeType, caption, sender));
+    });
   }
 
   nudge() {
-    return this.serial(() => this._nudge());
+    return this.serial(async () => this.remembered(await this._nudge()));
   }
 
-  async _handleText(raw, sender) {
-    const addressed = /\bbasil\b/i.test(raw);
+  remember(who, text) {
+    if (!text) return;
+    this.recent.push({ who, text: String(text) });
+    if (this.recent.length > RECENT_MAX) this.recent.shift();
+  }
+
+  remembered(reply) {
+    if (reply) this.remember('Basil', reply);
+    return reply;
+  }
+
+  async _handleText(raw, sender, { toBasil = false, recent = [] } = {}) {
+    const addressed = toBasil || /\bbasil\b/i.test(raw);
     // Strip an @mention of the bot or a "bot," / "Basil," prefix.
     const text = raw.trim().replace(/^@\S+\s*/, '').replace(/^(?:bot|basil)\s*[,:!-]?\s*/i, '').trim();
     if (!text) return addressed ? 'Hi! Say *help* to see what I can do.' : null;
@@ -105,7 +133,7 @@ export class KitchenBot {
     const url = findUrl(text);
     if (url) return this.importRecipeLink(url, text, sender);
 
-    return this.plainEnglish(text, sender, addressed);
+    return this.plainEnglish(text, sender, addressed, recent);
   }
 
   /** The fixed commands. Returns undefined if the text isn't one. */
@@ -160,11 +188,17 @@ export class KitchenBot {
   }
 
   /** Anything that isn't a fixed command: ask the text model what was meant. */
-  async plainEnglish(text, sender, addressed) {
+  async plainEnglish(text, sender, addressed, recent = []) {
     if (!this.ai) return null;
     let intent;
+    const waiting = this.pendingActive();
     try {
-      intent = await understand(this.ai, text, { now: this.now(), waitingFor: this.pendingActive() ? QUESTIONS[this.pending.kind] : null });
+      intent = await understand(this.ai, text, {
+        now: this.now(),
+        waitingFor: waiting ? QUESTIONS[this.pending.kind] : null,
+        recent,
+        pending: waiting ? this.pendingForModel() : null,
+      });
     } catch (err) {
       this.log(`Text model failed: ${err.message}`);
       return addressed ? 'Sorry, my brain is offline for a moment. The usual commands still work: say *help*.' : null;
@@ -187,6 +221,11 @@ export class KitchenBot {
       case 'shop': return this.shop();
       case 'done': return this.askToClear(sender);
       case 'help': return HELP;
+      case 'edit':
+        if (this.pendingActive() && ['recipe', 'photo', 'plan'].includes(this.pending.kind)) return this.applyEdits(intent.changes, intent.then === 'yes', sender);
+        return addressed ? "Sorry, I'm not sure what that's about. Say *help* to see what I can do." : null;
+      case 'chat':
+        return addressed ? intent.reply : null;
       case 'yes':
       case 'no':
         if (this.pendingActive()) return this.handlePendingReply(intent.action, intent.action, sender);
@@ -325,12 +364,18 @@ export class KitchenBot {
   }
 
   /** Put recipes' ingredients on the list, leaving out pantry items. */
-  async addIngredientsOf(chosen, sender) {
+  async addIngredientsOf(chosen, sender, { have = [] } = {}) {
     const [ingredients, pantry] = await Promise.all([this.store.getIngredients(), this.getPantry()]);
     const items = [];
     const skipped = [];
+    const haveNow = new Set(have.map(norm));
+    const leftOut = [];
     for (const r of chosen) {
       for (const ing of ingredients.filter((i) => i.recipeId.toUpperCase() === r.id.toUpperCase())) {
+        if (haveNow.has(norm(ing.ingredient))) {
+          if (!leftOut.some((s) => norm(s) === norm(ing.ingredient))) leftOut.push(ing.ingredient);
+          continue;
+        }
         if (inPantry(ing.ingredient, pantry)) {
           if (!skipped.some((s) => norm(s) === norm(ing.ingredient))) skipped.push(ing.ingredient);
           continue;
@@ -339,10 +384,10 @@ export class KitchenBot {
       }
     }
     const list = await this.store.getList();
-    if (!items.length) return { added: 0, skipped, total: list.length };
+    if (!items.length) return { added: 0, skipped, leftOut, total: list.length };
     const next = mergeItems(list, items, { by: sender, at: this.stamp() });
     await this.store.saveList(next);
-    return { added: items.length, skipped, total: next.length };
+    return { added: items.length, skipped, leftOut, total: next.length };
   }
 
   // ---- The week's dinners ------------------------------------------------------
@@ -451,18 +496,43 @@ export class KitchenBot {
   }
 
   offerRecipe(recipe, sender) {
-    this.pending = { kind: 'recipe', items: recipe.ingredients, recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '' }, by: sender, at: this.now().getTime() };
+    this.pending = { kind: 'recipe', items: recipe.ingredients, have: [], recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '' }, by: sender, at: this.now().getTime() };
     return this.recipeSummary('📖 Found');
   }
 
   recipeSummary(title) {
     const { recipe, items } = this.pending;
-    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${numbered(items)}\n\nSave it to the recipes? Reply *yes*, fix it first ("3 garlic", "drop 2", "also lemon", "call it Mum's chilli"), or *no*.`;
+    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${this.pendingLines().map((l, i) => `${i + 1}. ${l}`).join('\n')}\n\nSave it to the recipes? Reply *yes*, or just tell me what to change ("oat milk instead", "no chives", "we've got cheese", "call it Mum's pie"), or *no*.`;
   }
 
-  async saveRecipe(p) {
+  /** The waiting items as text, with "got it" on recipe ingredients they already have. */
+  pendingLines() {
+    const p = this.pending;
+    if (p.kind === 'plan') return p.picks.map((r, i) => `${WEEK[i]}: ${r.name}`);
+    const have = new Set((p.have || []).map(norm));
+    return p.items.map((r) => formatItem(r) + (have.has(norm(r.item)) ? ' ✓ got it' : ''));
+  }
+
+  /** What Basil is waiting on, for the text model. */
+  pendingForModel() {
+    const p = this.pending;
+    if (!['recipe', 'photo', 'plan'].includes(p.kind)) return null;
+    return { kind: p.kind, title: p.recipe?.name, lines: this.pendingLines() };
+  }
+
+  async saveRecipe(p, sender) {
     const id = await this.store.addRecipe({ ...p.recipe, ingredients: p.items });
-    return `✅ Saved as ${id} ${p.recipe.name} (${p.items.length} ingredients). Say "this week ${id}" to add them to the list.`;
+    const have = (p.have || []).filter((h) => p.items.some((i) => norm(i.item) === norm(h)));
+    this.pending = { kind: 'cook', recipe: { id, name: p.recipe.name }, have, by: sender, at: this.now().getTime() };
+    const leaving = have.length ? ` I'll leave out ${joinAnd(have)} as you've got ${have.length > 1 ? 'them' : 'it'}.` : '';
+    return `✅ Saved as ${id} ${p.recipe.name} (${p.items.length} ingredients).\nShall I put the ingredients on the shopping list?${leaving} Reply *yes* or *no*.`;
+  }
+
+  async cookSaved(p, sender) {
+    const { added, skipped, leftOut, total } = await this.addIngredientsOf([p.recipe], p.by || sender, { have: p.have });
+    let reply = `🛒 Added ${added} ingredient${added === 1 ? '' : 's'} for ${p.recipe.name}. ${total} on the list.`;
+    if (leftOut.length) reply += ` Left out (you've got): ${leftOut.join(', ')}.`;
+    return reply + skippedNote(skipped);
   }
 
   // ---- Photos --------------------------------------------------------------
@@ -512,18 +582,15 @@ export class KitchenBot {
   async handlePendingReply(text, lower, sender) {
     const p = this.pending;
     let m;
-    if (YES.test(lower)) {
-      this.pending = null;
-      if (p.kind === 'plan') return this.acceptPlan(p, sender);
-      if (p.kind === 'recipe') return this.saveRecipe(p);
-      if (p.kind === 'done') return this.clearList();
-      return this.addToList(p.items, { source: 'photo', by: p.by || sender });
-    }
+    if (YES.test(lower)) return this.acceptPending(sender);
     if (NO.test(lower)) {
       this.pending = null;
-      return { photo: 'OK, ignored that photo.', plan: 'OK, no changes to the week.', recipe: "OK, I won't save it.", done: 'OK, the list stays as it is.' }[p.kind];
+      return {
+        photo: 'OK, ignored that photo.', plan: 'OK, no changes to the week.', recipe: "OK, I won't save it.", done: 'OK, the list stays as it is.',
+        cook: `OK, it's saved for another time. Say "this week ${p.recipe?.id}" when you want it.`,
+      }[p.kind];
     }
-    if (p.kind === 'done') return undefined;
+    if (p.kind === 'done' || p.kind === 'cook') return undefined;
 
     if (p.kind === 'plan') {
       if ((m = lower.match(/^(?:swap|change|replace|not)\s+(\d)$/))) {
@@ -548,28 +615,146 @@ export class KitchenBot {
       return undefined;
     }
 
-    // photo and recipe: edit the list of items
-    if (p.kind === 'recipe' && (m = text.match(/^(?:call it|name it|rename(?: it)?(?: to)?|name|title)\s*:?\s+(.+)$/i))) {
-      p.recipe.name = m[1].trim().replace(/^["']|["']$/g, '');
-      return this.recipeSummary('Now');
+    // photo and recipe: several fixes in one message, one per line ("no chives\nalso lemon")
+    const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 1) {
+      const changes = [];
+      for (const line of lines) {
+        const c = this.simpleEdit(line);
+        if (!c) return undefined; // something only the text model can read
+        changes.push(...c);
+      }
+      return this.applyEdits(changes, false, sender);
     }
-    if ((m = text.match(/^(?:drop|not|no)\s+((?:\d+[\s,]*(?:and\s+)?)+)$/i))) {
-      const nums = [...m[1].matchAll(/\d+/g)].map((x) => Number(x[0]) - 1).sort((a, b) => b - a);
-      for (const i of nums) if (i >= 0 && i < p.items.length) p.items.splice(i, 1);
-      return this.pendingSummary();
+    const one = this.simpleEdit(text);
+    if (one) return this.applyEdits(one, false, sender);
+    return undefined;
+  }
+
+  /** Accept whatever Basil is waiting on (a "yes"). */
+  async acceptPending(sender) {
+    const p = this.pending;
+    this.pending = null;
+    if (p.kind === 'plan') return this.acceptPlan(p, sender);
+    if (p.kind === 'recipe') return this.saveRecipe(p, sender);
+    if (p.kind === 'done') return this.clearList();
+    if (p.kind === 'cook') return this.cookSaved(p, sender);
+    return this.addToList(p.items, { source: 'photo', by: p.by || sender });
+  }
+
+  /**
+   * One line of a fix to a waiting photo or recipe, as changes by number, or null
+   * if it isn't one of the simple forms ("drop 2", "no chives", "3 is 2 lemons",
+   * "also lemon", "call it Mum's chilli").
+   */
+  simpleEdit(text) {
+    const p = this.pending;
+    let m;
+    if (p.kind === 'recipe' && (m = text.match(/^(?:call it|name it|rename(?: it)?(?: to)?|name|title)\s*:?\s+(.+)$/i))) {
+      return [{ op: 'rename', name: m[1].trim().replace(/^["']|["']$/g, '') }];
+    }
+    if ((m = text.match(/^(?:drop|not|no|without|remove|skip)\s+((?:\d+[\s,]*(?:and\s+)?)+)$/i))) {
+      return [...m[1].matchAll(/\d+/g)].map((x) => ({ op: 'drop', n: Number(x[0]) })).filter((c) => c.n >= 1 && c.n <= p.items.length);
+    }
+    if ((m = text.match(/^(?:drop|no|without|remove|skip)\s+(?:the\s+)?([a-z][a-z ]*?)[.!]*$/i))) {
+      // Only an exact or partial ingredient name: "no chives", not "no flour as we have some".
+      const q = norm(m[1]);
+      let i = p.items.findIndex((r) => norm(r.item) === q);
+      if (i === -1) i = p.items.findIndex((r) => q.length >= 3 && norm(r.item).split(' ').some((w) => w === q || norm(w) === q));
+      if (i === -1) i = p.items.findIndex((r) => q.length >= 3 && norm(r.item).includes(q));
+      return i === -1 ? null : [{ op: 'drop', n: i + 1 }];
     }
     if ((m = text.match(/^(\d+)\s*(?:is|=|:|should be|->|to)?\s+(.+)$/i))) {
-      const i = Number(m[1]) - 1;
-      if (i >= 0 && i < p.items.length) {
-        p.items[i] = parseItem(m[2]);
-        return this.pendingSummary();
-      }
+      const n = Number(m[1]);
+      if (n >= 1 && n <= p.items.length) return [{ op: 'change', n, ...parseItem(m[2]) }];
     }
     if ((m = text.match(/^(?:also|plus|and)\s+(.+)$/is))) {
-      p.items.push(...parseItems(m[1]));
-      return this.pendingSummary();
+      return parseItems(m[1]).map((it) => ({ op: 'add', ...it }));
     }
-    return undefined;
+    return null;
+  }
+
+  /** Apply changes (numbers refer to the list as Basil last showed it), then show it again. */
+  async applyEdits(changes, thenAccept, sender) {
+    const p = this.pending;
+    if (p.kind === 'plan') return this.applyPlanEdits(changes, thenAccept, sender);
+    const items = p.items;
+    p.have = p.have || [];
+    const changed = [];
+    const dropped = [];
+    const have = [];
+    const added = [];
+    const drop = new Set();
+    for (const c of changes) {
+      const i = c.n - 1;
+      const valid = Number.isInteger(i) && i >= 0 && i < items.length;
+      if (c.op === 'rename' && p.kind === 'recipe') {
+        p.recipe.name = c.name;
+      } else if (c.op === 'change' && valid) {
+        const before = items[i];
+        const after = { item: c.item || before.item, qty: c.qty ?? before.qty ?? '', unit: c.unit ?? before.unit ?? '' };
+        items[i] = after;
+        if (norm(after.item) !== norm(before.item)) {
+          changed.push(`${before.item} → ${after.item}`);
+          p.have = p.have.filter((h) => norm(h) !== norm(before.item));
+        } else changed.push(formatItem(after));
+      } else if (c.op === 'drop' && valid) {
+        drop.add(i);
+      } else if (c.op === 'have' && valid) {
+        if (p.kind === 'recipe') {
+          if (!p.have.some((h) => norm(h) === norm(items[i].item))) p.have.push(items[i].item);
+          have.push(items[i].item);
+        } else drop.add(i);
+      } else if (c.op === 'add' && c.item) {
+        added.push({ item: c.item, qty: c.qty || '', unit: c.unit || '' });
+      }
+    }
+    for (const i of [...drop].sort((a, b) => b - a)) {
+      const [gone] = items.splice(i, 1);
+      dropped.unshift(gone.item);
+      p.have = p.have.filter((h) => norm(h) !== norm(gone.item));
+    }
+    items.push(...added);
+    p.at = this.now().getTime(); // the question stays open while they're fixing it
+
+    if (thenAccept && items.length) return this.acceptPending(sender);
+
+    const notes = [];
+    if (changed.length) notes.push(`changed ${changed.join(', ')}`);
+    if (dropped.length) notes.push(`taken out ${joinAnd(dropped)}`);
+    if (have.length) notes.push(`kept ${joinAnd(have)} in the recipe but you've got ${have.length > 1 ? 'them' : 'it'}, so ${have.length > 1 ? 'they' : 'it'} won't go on the shopping list`);
+    if (added.length) notes.push(`added ${joinAnd(added.map((a) => a.item))}`);
+    const done = notes.length ? `👍 I've ${joinAnd(notes)}.\n\n` : '';
+    const summary = this.pendingSummary();
+    return this.pending ? done + summary : summary;
+  }
+
+  async applyPlanEdits(changes, thenAccept, sender) {
+    const p = this.pending;
+    const recipes = await this.store.getRecipes();
+    const drop = new Set();
+    for (const c of changes) {
+      const i = c.n - 1;
+      if (!Number.isInteger(i) || i < 0 || i >= p.picks.length) continue;
+      if (c.op === 'drop') drop.add(i);
+      if (c.op === 'swap') {
+        let next = null;
+        if (c.recipe) {
+          const n = norm(c.recipe);
+          next = recipes.find((r) => norm(r.name) === n || r.id.toUpperCase() === c.recipe.toUpperCase()) || recipes.find((r) => norm(r.name).includes(n));
+        }
+        next = next || swapOne(recipes, p.picks, new Set(p.recent), this.rand);
+        if (next) p.picks[i] = next;
+      }
+    }
+    for (const i of [...drop].sort((a, b) => b - a)) p.picks.splice(i, 1);
+    if (!p.picks.length) {
+      this.pending = null;
+      return 'Nothing left, so no changes to the week.';
+    }
+    p.at = this.now().getTime();
+    if (thenAccept) return this.acceptPending(sender);
+    return this.planSummary('Now');
   }
 
   pendingSummary() {
@@ -592,6 +777,11 @@ export class KitchenBot {
     parts.push('Want dinner ideas for the week? Say *plan this week*.');
     return parts.join('\n');
   }
+}
+
+/** "a", "a and b", "a, b and c" */
+function joinAnd(xs) {
+  return xs.length <= 1 ? (xs[0] || '') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`;
 }
 
 function skippedNote(skipped) {

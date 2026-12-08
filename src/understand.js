@@ -22,15 +22,63 @@ const ACTIONS = `Actions (pick exactly one):
 - yes / no: an answer to Basil's last question (only when Basil is waiting for one).
 - none: anything else.`;
 
-export function systemPrompt({ today, waitingFor }) {
+const EDIT_HELP = {
+  recipe: `- edit: change the recipe Basil is waiting to save, before it is saved. {"action":"edit","changes":[...]}
+  Changes, by the ingredient's number in the list above:
+    {"op":"change","n":2,"item":"Oat milk"}   swap an ingredient for another (keep qty/unit unless they give new ones; add "qty"/"unit" if they do)
+    {"op":"drop","n":5}                       take it out of the recipe (they don't want it, don't like it, or leave it out)
+    {"op":"have","n":4}                       keep it in the recipe but they already HAVE it at home, so don't put it on the shopping list
+    {"op":"add","item":"Lemon","qty":"1","unit":""}  a new ingredient
+    {"op":"rename","name":"Mum's fish pie"}   a new name for the recipe
+  Add "then":"yes" if the same message also says to go ahead and save it.`,
+  photo: `- edit: change the shopping items Basil read from a photo, before adding them. {"action":"edit","changes":[...]}
+  Changes, by the item's number in the list above:
+    {"op":"change","n":2,"item":"Oat milk","qty":"2","unit":"l"}  correct an item
+    {"op":"drop","n":5}                       take it out (also when they say they already have it)
+    {"op":"add","item":"Lemon","qty":"1","unit":""}  a new item`,
+  plan: `- edit: change the dinner plan Basil suggested, before it is used. {"action":"edit","changes":[...]}
+  Changes, by the night's number in the list above:
+    {"op":"swap","n":2}                       a different dinner for that night ({"op":"swap","n":2,"recipe":"chilli"} if they name one)
+    {"op":"drop","n":3}                       no dinner from the plan that night`,
+};
+
+/** What Basil is waiting on, written out for the model. */
+function pendingText(pending) {
+  if (!pending) return '';
+  const lines = (pending.lines || []).map((l, i) => `${i + 1}. ${l}`).join('\n');
+  const what = {
+    recipe: `Basil has just shown them a recipe${pending.title ? ` called "${pending.title}"` : ''} and asked whether to save it, or fix it first:`,
+    photo: 'Basil has just read a photo and asked whether to add these items to the shopping list, or fix them first:',
+    plan: 'Basil has just suggested these dinners for the week and asked whether to use them:',
+  }[pending.kind];
+  const rule = {
+    recipe: `The next message about food is almost certainly a reply to this: treat ingredient names, "no X", "without X", "X instead", swaps and "we have X" as edits to the recipe, NOT as shopping-list adds. One message can hold several changes, one per line or comma. A bare ingredient name that is a variety of one in the recipe ("oat milk" when the recipe has milk) means swap it. "No X as we have it / we've got some" means op "have". "No X" with no reason means drop.`,
+    photo: 'The next message about food is almost certainly a correction to these items. One message can hold several changes.',
+    plan: 'The next message about dinners is almost certainly about this plan.',
+  }[pending.kind];
+  if (!what) return '';
+  return `\n\n${what}\n${lines}\n${rule}`;
+}
+
+function recentText(recent) {
+  if (!recent?.length) return '';
+  const lines = recent.map((m) => `${m.who}: ${m.text.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+  return `\n\nThe last few messages in the group, oldest first (for context only; decide about the NEW message):\n${lines}`;
+}
+
+export function systemPrompt({ today, waitingFor, recent, pending }) {
+  const edit = pending && EDIT_HELP[pending.kind] ? `\n${EDIT_HELP[pending.kind]}` : '';
   return `You are Basil, a helpful kitchen assistant in a WhatsApp group shared by a couple in the UK.
 They mostly chat to each other in the group. Decide whether a message is meant for you and, if so, what to do.
-Today is ${today}.${waitingFor ? `\nYou just asked them: "${waitingFor}". A reply like "go for it" or "sounds good" is yes; "nah" or "forget it" is no.` : ''}
+They type quickly on phones: read through typos, autocorrect slips and missing punctuation ("doing onion" is "spring onion", "well have" is "we'll have"), and messages split over several lines.
+Today is ${today}.${waitingFor ? `\nYou just asked them: "${waitingFor}". A reply like "go for it" or "sounds good" is yes; "nah" or "forget it" is no.` : ''}${recentText(recent)}${pendingText(pending)}
 
-${ACTIONS}
+${ACTIONS}${edit}
+- chat: a short friendly answer when they talk to YOU (name you, or reply to you) with a question or remark that none of the actions fit, e.g. a cooking question. {"action":"chat","reply":"..."} Keep it to one or two sentences, British English.
 
 Rules:
 - Use "add" when someone says the household needs something, has run out, or is low ("we're out of eggs", "need loo roll", "can you add oat milk"). Use British item names, capitalised, singular quantities as numbers ("2 tins of chickpeas" -> {"item":"Chickpeas","qty":"2","unit":"tin"}). Units: g, kg, ml, l, pint, pack, tin, jar, bottle, bag, box, loaf, or "".
+- Use the recent messages to understand follow-ups ("and bread", "actually make that 2", "that one", "yes do that").
 - Use "none" for chat between the two of them, plans, feelings, questions not about food shopping, recipes or meals, and for someone saying THEY will buy something themselves ("I'll grab milk on the way home").
 - If unsure, use "none".
 - Reply with ONLY one JSON object, no other text.`;
@@ -87,6 +135,13 @@ export function normalise(r) {
     }
     case 'dinner':
       return { action, day: str(r.day) || 'today' };
+    case 'edit': {
+      const changes = list(r.changes).map(normChange).filter(Boolean);
+      if (!changes.length) return { action: 'none' };
+      return str(r.then).toLowerCase() === 'yes' ? { action, changes, then: 'yes' } : { action, changes };
+    }
+    case 'chat':
+      return str(r.reply) ? { action, reply: str(r.reply).slice(0, 600) } : { action: 'none' };
     case 'list': case 'recipes': case 'week': case 'pantry': case 'usuals':
     case 'shop': case 'done': case 'help': case 'yes': case 'no':
       return { action };
@@ -95,7 +150,39 @@ export function normalise(r) {
   }
 }
 
-export async function understand(ai, text, { now, waitingFor }) {
-  const r = await ai.json(systemPrompt({ today: todayText(now), waitingFor }), text, { maxTokens: 300 });
+/** One change from an "edit" answer, checked; null if it makes no sense. */
+function normChange(c) {
+  if (!c || typeof c !== 'object') return null;
+  const op = str(c.op).toLowerCase();
+  const n = Number(c.n);
+  const hasN = Number.isInteger(n) && n >= 1 && n <= 100;
+  const item = str(c.item ?? c.name);
+  const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
+  switch (op) {
+    case 'drop': case 'have':
+      return hasN ? { op, n } : null;
+    case 'change':
+      if (!hasN || !(item || str(c.qty))) return null;
+      return { op, n, item: item ? cap(item) : '', qty: c.qty === undefined ? undefined : str(c.qty), unit: c.unit === undefined ? undefined : str(c.unit) };
+    case 'add':
+      return item ? { op, item: cap(item), qty: str(c.qty), unit: str(c.unit) } : null;
+    case 'rename':
+      return str(c.name) ? { op, name: str(c.name).replace(/^["']|["']$/g, '') } : null;
+    case 'swap':
+      return hasN ? { op, n, recipe: str(c.recipe) } : null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * @param {object} ctx
+ * @param {Date} ctx.now
+ * @param {string} [ctx.waitingFor] - Basil's open question
+ * @param {{who: string, text: string}[]} [ctx.recent] - the last few group messages, oldest first
+ * @param {{kind: string, title?: string, lines: string[]}} [ctx.pending] - what Basil is waiting to save
+ */
+export async function understand(ai, text, { now, waitingFor, recent, pending }) {
+  const r = await ai.json(systemPrompt({ today: todayText(now), waitingFor, recent, pending }), text, { maxTokens: 400 });
   return normalise(r);
 }
