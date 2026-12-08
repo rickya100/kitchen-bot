@@ -155,6 +155,7 @@ In the Kitchen group:
 | `recipes` | Shows recipe IDs from the sheet |
 | `recipes with tofu` | Lists recipes that use an ingredient (also `tofu recipes`, `recipes tofu`, `recipes with tofu and rice`). Never changes the list |
 | `this week R003 R007` | Adds those recipes' ingredients (names work too: `this week chilli`). Pantry items are left out |
+| `cook pancakes` (or "how do we make pancakes?", "pancake recipe", `cook R006 for 2`) | Shows the recipe's amounts and method to cook from, scaled if you say how many. Nothing goes on the list. Older recipes get their method from their link the first time |
 | `plan this week` (or `plan 3 dinners`, `suggest some dinners`) | Suggests dinners from your recipes, avoiding ones from the last three weeks. Reply **yes** to put them on the This Week tab and add the ingredients, `swap 2` for another, `drop 3` to skip a night, or `no` |
 | `week` | Shows this week's dinners |
 | `what's for dinner Thursday?` (or `tonight`, `tomorrow`) | Says what's planned |

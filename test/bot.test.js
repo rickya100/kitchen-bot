@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseItem, parseItems, mergeItems, findRow } from '../src/parse.js';
 import { parseListReply } from '../src/vision/prompt.js';
-import { KitchenBot, ingredientQuery } from '../src/commands.js';
+import { KitchenBot, ingredientQuery, cookQuery, scaleQty } from '../src/commands.js';
 
 class FakeStore {
   constructor() {
@@ -36,6 +36,8 @@ class FakeStore {
   async getStaples() { return this.staples; }
   async getHistory() { return this.history.map((h) => ({ ...h, source: h.source || '' })); }
   async addRecipe(r) { this.saved.push(r); return 'R006'; }
+  methods = {};
+  async saveMethod(id, steps) { this.methods[id] = steps; }
 }
 
 const mk = (visionItems = [], { ai = null, rand = () => 0, recipe = null } = {}) => {
@@ -482,4 +484,81 @@ test('normalise checks edit changes', () => {
   assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'drop', n: '3' }, { op: 'explode' }, { op: 'drop' }] }), { action: 'edit', changes: [{ op: 'drop', n: 3 }] });
   assert.deepEqual(normalise({ action: 'edit', changes: [] }), { action: 'none' });
   assert.deepEqual(normalise({ action: 'chat' }), { action: 'none' });
+});
+
+const PANCAKES = { id: 'R006', name: 'Fluffy pancakes', serves: '4', link: '', method: ['Whisk the flour, eggs and milk.', 'Fry ladlefuls for 1 min each side.'] };
+const pancakeStore = (store) => {
+  store.recipes.push(PANCAKES);
+  store.ingredients.push(
+    { recipeId: 'R006', ingredient: 'Plain flour', qty: '100', unit: 'g' },
+    { recipeId: 'R006', ingredient: 'Eggs', qty: '2', unit: '' },
+    { recipeId: 'R006', ingredient: 'Milk', qty: '300', unit: 'ml' },
+  );
+};
+
+test('cookQuery spots "show me a recipe to cook" and leaves chat alone', () => {
+  assert.deepEqual(cookQuery('cook pancakes'), { name: 'pancakes', serves: undefined, sure: true });
+  assert.deepEqual(cookQuery('How do we make the pancakes?'), { name: 'pancakes', serves: undefined, sure: true });
+  assert.deepEqual(cookQuery('recipe for fish pie for 2 please'), { name: 'fish pie', serves: 2, sure: true });
+  assert.deepEqual(cookQuery('pancake recipe'), { name: 'pancake', serves: undefined, sure: false });
+  assert.deepEqual(cookQuery("let's cook R6 for six"), { name: 'R6', serves: 6, sure: true });
+  assert.equal(cookQuery('make sure you lock the door').sure, false);
+  assert.equal(cookQuery('see you later'), null);
+  assert.equal(scaleQty('100', 0.5), '50');
+  assert.equal(scaleQty('2', 0.5), '1');
+  assert.equal(scaleQty('3', 0.5), '1.5');
+  assert.equal(scaleQty('', 2), '');
+});
+
+test('cook shows amounts and method without touching the list', async () => {
+  const { store, bot } = mk();
+  pancakeStore(store);
+  const r = await bot.handleText('cook pancakes', 'Alexandra');
+  assert.match(r, /🍳 \*Fluffy pancakes\* \(R006, serves 4\)/);
+  assert.match(r, /• Plain flour \(100g\)\n• Eggs \(2\)\n• Milk \(300ml\)/);
+  assert.match(r, /1\. Whisk the flour, eggs and milk\.\n2\. Fry ladlefuls/);
+  assert.equal(store.list.length, 0);
+  assert.match(await bot.handleText('how do we make pancakes for 2?', 'Alexandra'), /scaled for 2 \(the recipe serves 4\)[\s\S]*Plain flour \(50g\)[\s\S]*Eggs \(1\)/);
+  assert.match(await bot.handleText('cook lasagne', 'Rich'), /couldn't find a recipe called "lasagne"/);
+  assert.equal(await bot.handleText('make sure you lock up', 'Rich'), null, 'no recipe, no model: stays quiet');
+  assert.match(await bot.handleText('this week R006', 'Rich'), /Added ingredients for Fluffy pancakes/);
+});
+
+test('cook asks which when several match; plain English show_recipe', async () => {
+  const ai = fakeAI({ 'what ratio of flour to milk for pancakes again?': { action: 'show_recipe', recipe: 'pancakes' } });
+  const { store, bot } = mk([], { ai });
+  pancakeStore(store);
+  store.recipes.push({ id: 'R007', name: 'Banana pancakes' });
+  assert.match(await bot.handleText('cook pancakes', 'Rich'), /Which one\?\nR006 Fluffy pancakes\nR007 Banana pancakes/);
+  ai.json = async () => ({ action: 'show_recipe', recipe: 'fluffy pancakes' });
+  assert.match(await bot.handleText('what ratio of flour to milk for pancakes again?', 'Rich'), /Fluffy pancakes[\s\S]*Milk \(300ml\)/);
+});
+
+test('older recipes get their method from the link once, and keep it', async () => {
+  const realFetch = globalThis.fetch;
+  let fetches = 0;
+  globalThis.fetch = async () => { fetches++; return new Response('<script type="application/ld+json">{"@type":"Recipe","name":"Chilli","recipeIngredient":["1 onion"],"recipeInstructions":[{"@type":"HowToSection","itemListElement":[{"@type":"HowToStep","text":"<p>Fry the onion.</p>"},{"@type":"HowToStep","text":"Simmer for 20 mins."}]}]}</script>', { headers: { 'content-type': 'text/html' } }); };
+  try {
+    const { store, bot } = mk();
+    store.recipes[1] = { ...store.recipes[1], link: 'https://www.bbcgoodfood.com/recipes/chilli', serves: '4' };
+    const r = await bot.handleText('cook veggie chilli', 'Rich');
+    assert.match(r, /1\. Fry the onion\.\n2\. Simmer for 20 mins\./);
+    assert.deepEqual(store.methods.R003, ['Fry the onion.', 'Simmer for 20 mins.']);
+    assert.equal(fetches, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a recipe link keeps the method when saved', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<script type="application/ld+json">{"@type":"Recipe","name":"Pancakes","recipeYield":"8","recipeIngredient":["100g plain flour","2 eggs"],"recipeInstructions":"1. Whisk it all. 2. Fry."}</script>', { headers: { 'content-type': 'text/html' } });
+  try {
+    const { store, bot } = mk();
+    assert.match(await bot.handleText('https://www.bbcgoodfood.com/recipes/pancakes', 'Rich'), /Method: 2 steps/);
+    await bot.handleText('yes', 'Rich');
+    assert.deepEqual(store.saved[0].method, ['Whisk it all.', 'Fry.']);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

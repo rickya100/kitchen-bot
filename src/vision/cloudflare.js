@@ -40,7 +40,7 @@ export class CloudflareVision {
 
   /** A cookbook photo -> { name, serves, ingredients } (raw; the bot tidies it). */
   async readRecipe(buffer, mimeType) {
-    return parseJsonReply(await this.ask(RECIPE_PROMPT, buffer, mimeType, 1500));
+    return parseJsonReply(await this.ask(RECIPE_PROMPT, buffer, mimeType, 3000));
   }
 
   async ask(prompt, buffer, mimeType, maxTokens = 800) {

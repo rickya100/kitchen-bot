@@ -8,7 +8,7 @@
 
 import { parseItems, mergeItems, findRow, numbered, formatItem, norm, splitItems, parseItem } from './parse.js';
 import { understand, dayName } from './understand.js';
-import { findUrl, recipeFromUrl, cleanRecipe } from './recipe.js';
+import { findUrl, recipeFromUrl, cleanRecipe, methodFromUrl } from './recipe.js';
 import { WEEK, recentRecipeIds, pickDinners, swapOne, inPantry } from './plan.js';
 
 const PENDING_TTL_MS = 3 * 60 * 60 * 1000; // a question ("right?") stays open for 3 hours
@@ -23,7 +23,8 @@ export const HELP = `Hi, I'm Basil 🌿 Just talk to me normally ("we're out of 
 • *week*: this week's dinners
 • *recipes*: show recipe IDs
 • *recipes with* tofu: recipes that use an ingredient
-• *this week* R003 R007: add those recipes' ingredients
+• *cook* pancakes (or "how do we make pancakes?"): show the recipe and method, nothing added to the list. *cook pancakes for 2* scales it
+• *this week* R003 R007: add those recipes' ingredients to the list
 • *usuals*: add the ticked usual buys
 • *pantry*: things you always have in (I skip them from recipes)
 • *shop*: tell Rich the list is ready for Tesco
@@ -161,8 +162,14 @@ export class KitchenBot {
 
     if (/^(?:(?:show|what'?s|what is)\s+)?(?:(?:this|the)\s+)?(?:week|week'?s plan|weekly plan|menu|meal plan|dinners)\??$/i.test(lower)) return this.showWeek();
 
-    if ((m = text.match(/^(?:this week|week|cook|recipes?)\s*:?\s+(.+)$/is))) {
+    if ((m = text.match(/^(?:this week|week|recipes?)\s*:?\s+(.+)$/is))) {
       return this.addRecipes(m[1], sender);
+    }
+
+    const cook = cookQuery(text);
+    if (cook) {
+      const r = await this.showRecipe(cook.name, cook.serves, { quietIfMissing: !cook.sure });
+      if (r !== undefined) return r;
     }
 
     if ((m = lower.match(/^plan(?:\s+(?:me|us))?(?:\s+(\d))?(?:\s+(?:this|the|next|our))?(?:\s+(?:week|week's|weeks|dinners|meals|teas))*\s*(?:please)?[.!?]*$/)) ||
@@ -211,6 +218,7 @@ export class KitchenBot {
       case 'recipes': return this.showRecipes();
       case 'search': return this.searchRecipes(intent.ingredient);
       case 'cook': return this.addRecipes(intent.recipes.join(', '), sender);
+      case 'show_recipe': return this.showRecipe(intent.recipe, intent.serves);
       case 'plan': return this.suggestPlan(intent.nights || DEFAULT_NIGHTS, sender);
       case 'dinner': return this.dinnerOn(intent.day);
       case 'week': return this.showWeek();
@@ -363,6 +371,69 @@ export class KitchenBot {
     return reply;
   }
 
+  /** Recipes matching a name or ID ("pancakes", "R006", "6"), best first. */
+  findRecipes(recipes, query) {
+    const q = query.trim();
+    if (/^r?\d{1,4}$/i.test(q)) {
+      const id = 'R' + q.replace(/^r/i, '').padStart(3, '0');
+      return recipes.filter((r) => r.id.toUpperCase() === id);
+    }
+    const n = norm(q.replace(/^(?:the|our|my|some|a|an)\s+/i, ''));
+    if (n.length < 2) return [];
+    const exact = recipes.filter((r) => norm(r.name) === n);
+    if (exact.length) return exact;
+    const qw = words(n);
+    return recipes.filter((r) => containsWords(words(r.name), qw) || (n.length >= 4 && norm(r.name).includes(n)));
+  }
+
+  /**
+   * "cook pancakes": the recipe's amounts and method, to cook from. Nothing goes
+   * on the shopping list. Recipes saved before methods were kept get theirs
+   * read from their link the first time, and saved.
+   * Returns undefined (so the message is treated as something else) when
+   * quietIfMissing and no recipe matches.
+   */
+  async showRecipe(query, serves, { quietIfMissing = false } = {}) {
+    const recipes = await this.store.getRecipes();
+    const hits = this.findRecipes(recipes, query);
+    if (!hits.length) {
+      if (quietIfMissing) return undefined;
+      return `I couldn't find a recipe called "${query}". Say *recipes* to see them all, or send me a link to save it.`;
+    }
+    if (hits.length > 1) {
+      return `Which one?\n${hits.slice(0, 8).map((r) => `${r.id} ${r.name}`).join('\n')}\n\nSay e.g. "cook ${hits[0].id}".`;
+    }
+    const r = hits[0];
+    const ingredients = (await this.store.getIngredients()).filter((i) => i.recipeId.toUpperCase() === r.id.toUpperCase());
+    let method = r.method || [];
+    const link = findUrl(r.link || '');
+    if (!method.length && link) {
+      try {
+        method = await methodFromUrl(link, this.ai);
+        if (method.length && this.store.saveMethod) await this.store.saveMethod(r.id, method);
+      } catch (err) {
+        this.log(`Method from ${link}: ${err.message}`);
+      }
+    }
+    const base = Number(r.serves);
+    const factor = serves && base > 0 ? serves / base : 1;
+    const servesText = serves && base > 0 && serves !== base ? `, scaled for ${serves} (the recipe serves ${base})` : base > 0 ? `, serves ${base}` : '';
+    if (serves && !(base > 0)) this.log(`Can't scale ${r.id}: no "serves" in the sheet`);
+
+    const out = [`🍳 *${r.name}* (${r.id}${servesText})`];
+    if (ingredients.length) {
+      out.push('', '*You need:*', ...ingredients.map((i) => `• ${formatItem({ item: i.ingredient, qty: scaleQty(i.qty, factor), unit: i.unit })}`));
+    } else out.push('', 'No ingredients saved for this one yet.');
+    if (method.length) {
+      out.push('', '*Method:*', ...method.map((s, i) => `${i + 1}. ${s}`));
+    } else {
+      out.push('', link ? `I couldn't read the method from the link, so here it is to follow: ${link}` : 'No method saved for this one. Send me a photo of the method with the caption "recipe" and I\'ll keep it, or follow your nose 🙂');
+    }
+    if (serves && !(base > 0)) out.push('', "(I couldn't scale it: the sheet doesn't say how many it serves.)");
+    out.push('', `Nothing's been added to the shopping list. Say "this week ${r.id}" if you need to buy the ingredients.`);
+    return out.join('\n');
+  }
+
   /** Put recipes' ingredients on the list, leaving out pantry items. */
   async addIngredientsOf(chosen, sender, { have = [] } = {}) {
     const [ingredients, pantry] = await Promise.all([this.store.getIngredients(), this.getPantry()]);
@@ -496,13 +567,14 @@ export class KitchenBot {
   }
 
   offerRecipe(recipe, sender) {
-    this.pending = { kind: 'recipe', items: recipe.ingredients, have: [], recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '' }, by: sender, at: this.now().getTime() };
+    this.pending = { kind: 'recipe', items: recipe.ingredients, have: [], recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '', method: recipe.method || [] }, by: sender, at: this.now().getTime() };
     return this.recipeSummary('📖 Found');
   }
 
   recipeSummary(title) {
     const { recipe, items } = this.pending;
-    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${this.pendingLines().map((l, i) => `${i + 1}. ${l}`).join('\n')}\n\nSave it to the recipes? Reply *yes*, or just tell me what to change ("oat milk instead", "no chives", "we've got cheese", "call it Mum's pie"), or *no*.`;
+    const steps = recipe.method?.length ? `\n(Method: ${recipe.method.length} step${recipe.method.length === 1 ? '' : 's'}, saved with it. Say "cook ${recipe.name.toLowerCase()}" any time to see it.)` : '';
+    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${this.pendingLines().map((l, i) => `${i + 1}. ${l}`).join('\n')}${steps}\n\nSave it to the recipes? Reply *yes*, or just tell me what to change ("oat milk instead", "no chives", "we've got cheese", "call it Mum's pie"), or *no*.`;
   }
 
   /** The waiting items as text, with "got it" on recipe ingredients they already have. */
@@ -777,6 +849,41 @@ export class KitchenBot {
     parts.push('Want dinner ideas for the week? Say *plan this week*.');
     return parts.join('\n');
   }
+}
+
+/** A quantity times a factor, rounded to something you can measure. */
+export function scaleQty(qty, factor) {
+  if (factor === 1 || qty === '' || qty == null || isNaN(qty)) return qty;
+  const x = Number(qty) * factor;
+  const r = x >= 10 ? Math.round(x) : Math.round(x * 4) / 4;
+  return String(r || Math.round(x * 100) / 100);
+}
+
+/**
+ * "cook pancakes", "how do we make pancakes?", "pancake recipe", "recipe for
+ * the fish pie for 2" -> { name, serves, sure }. sure = they clearly asked for
+ * a recipe (so "not found" gets a reply); otherwise only a real match counts.
+ */
+export function cookQuery(text) {
+  let s = text.trim().replace(/[?.!]+$/, '').replace(/\s+please$/i, '').replace(/^(?:(?:can|could) you\s+)?(?:please\s+)?/i, '').trim();
+  let serves;
+  const f = s.match(/^(.*?)\s+for\s+(\d{1,2}|two|three|four|five|six|eight)(?:\s+(?:people|of us|portions|servings))?$/i);
+  if (f) {
+    s = f[1];
+    serves = Number(f[2]) || { two: 2, three: 3, four: 4, five: 5, six: 6, eight: 8 }[f[2].toLowerCase()];
+  }
+  const strip = (x) => x.replace(/^(?:the|our|my|some|a|an)\s+/i, '').replace(/\s+(?:recipe|method)$/i, '').trim();
+  let m;
+  if ((m = s.match(/^(?:cook|let'?s (?:cook|make|do)|(?:show|give|send)(?: me| us)? (?:the )?(?:recipe|method) for|(?:recipe|method|instructions) for|how (?:do|did|should|can) (?:i|we|you) (?:make|cook|do)|how to (?:make|cook))\s+(.+)$/i))) {
+    return { name: strip(m[1]), serves, sure: true };
+  }
+  if ((m = s.match(/^(?:make|show(?: me| us)?(?: the)?|what'?s in(?: the)?|what goes in(?: the)?|ingredients for(?: the)?)\s+(.+)$/i))) {
+    return { name: strip(m[1]), serves, sure: false };
+  }
+  if ((m = s.match(/^(.+?)\s+(?:recipe|method)$/i)) && m[1].split(/\s+/).length <= 5) {
+    return { name: strip(m[1]), serves, sure: false };
+  }
+  return null;
 }
 
 /** "a", "a and b", "a, b and c" */
