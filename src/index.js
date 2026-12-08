@@ -183,8 +183,18 @@ async function handle(sock, msg) {
 
   const text = m.conversation || m.extendedTextMessage?.text;
   if (!text) return;
-  const out = await bot.handleText(text, sender);
+  // A WhatsApp "reply" to one of Basil's messages counts as talking to Basil.
+  const quoted = m.extendedTextMessage?.contextInfo?.participant;
+  const toBasil = Boolean(quoted && isMe(sock, quoted));
+  const out = await bot.handleText(text, sender, { toBasil });
   if (out) await reply(sock, msg, out);
+}
+
+/** True if a JID (phone-number or LID form, with or without a device suffix) is the bot's own. */
+function isMe(sock, jid) {
+  const user = (j) => String(j || '').split('@')[0].split(':')[0];
+  const who = user(jid);
+  return Boolean(who) && [sock.user?.id, sock.user?.lid].some((j) => j && user(j) === who);
 }
 
 /**
