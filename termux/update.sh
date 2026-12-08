@@ -21,10 +21,19 @@ fi
 
 old_lock="$(git rev-parse HEAD:package-lock.json 2>/dev/null || true)"
 # Code edited by hand on the phone would block the update: put it aside (git stash).
-if ! git diff --quiet; then
-  git stash push -q -m "update $(date +%F)" && echo "Put aside local code edits (see: git stash list)."
+# Settings live in .env (not tracked), so this never touches GROUP_NAME etc.
+# --quiet HEAD also catches staged edits; -c gives git a name so stash works
+# on a phone where none was ever set.
+if ! git diff --quiet HEAD; then
+  git -c user.name=kb -c user.email=kb@phone stash push -q -m "update $(date +%F)" \
+    && echo "Put aside local code edits (see: git stash list)."
 fi
-git merge -q --ff-only "$up" || { echo "Update failed (see above). Nothing was changed."; exit 1; }
+if ! git merge -q --ff-only "$up"; then
+  # Still blocked (e.g. a stray copy of a file GitHub now has): match GitHub exactly.
+  # Ignored files (.env, auth/, logs/) are never touched by this.
+  echo "Retrying by matching GitHub exactly..."
+  git reset -q --hard "$up" || { echo "Update failed (see above). Nothing was changed."; exit 1; }
+fi
 if [ "$old_lock" != "$(git rev-parse HEAD:package-lock.json)" ]; then npm ci --omit=dev --no-audit --no-fund || exit 1; fi
 # refresh the boot script in case it changed
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
