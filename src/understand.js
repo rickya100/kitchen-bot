@@ -8,7 +8,8 @@ const ACTIONS = `Actions (pick exactly one):
 - list: show the shopping list.
 - recipes: show all recipes.
 - search: find recipes that use an ingredient. {"action":"search","ingredient":"tofu"}
-- cook: add named recipes' ingredients to the list. {"action":"cook","recipes":["chilli","R002"]}
+- cook: SHOPPING for named recipes: put their ingredients on the shopping list ("add the chilli stuff to the list", "we're doing R002 this week, get what we need"). {"action":"cook","recipes":["chilli","R002"]}
+- show_recipe: they want to SEE a saved recipe to cook it now: the amounts, ratios or method ("how do we make pancakes?", "pancake recipe please", "let's cook the fish pie", "what goes in the chilli", "how much flour for pancakes"). {"action":"show_recipe","recipe":"pancakes","serves":2} (serves only if they say how many people)
 - plan: suggest dinners for the week. {"action":"plan","nights":5} (nights only if they say a number)
 - dinner: what is planned for a day. {"action":"dinner","day":"Thu"} (Mon..Sun, "today" or "tomorrow")
 - week: show the whole week's dinner plan.
@@ -128,6 +129,11 @@ export function normalise(r) {
     case 'cook': {
       const recipes = list(r.recipes).map(str).filter(Boolean);
       return recipes.length ? { action, recipes } : { action: 'none' };
+    }
+    case 'show_recipe': {
+      const n = Number(r.serves);
+      if (!str(r.recipe)) return { action: 'recipes' };
+      return { action, recipe: str(r.recipe), serves: Number.isInteger(n) && n >= 1 && n <= 50 ? n : undefined };
     }
     case 'plan': {
       const n = Number(r.nights);

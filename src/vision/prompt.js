@@ -8,9 +8,10 @@ Use British spelling for items. Leave qty and unit as "" when the note doesn't g
 If the photo shows a recipe or a cookbook page rather than a shopping list, reply with just the word RECIPE.
 If the photo is not a shopping list, reply with [].`;
 
-export const RECIPE_PROMPT = `This photo shows a recipe (often a cookbook page). Read its title, how many it serves and its ingredients.
+export const RECIPE_PROMPT = `This photo shows a recipe (often a cookbook page). Read its title, how many it serves, its ingredients and its method.
 Reply with ONLY JSON, no other text, like:
-{"name":"Veggie chilli","serves":"4","ingredients":[{"item":"Red onion","qty":"2","unit":""},{"item":"Chopped tomatoes","qty":"2","unit":"tin"}]}
+{"name":"Veggie chilli","serves":"4","ingredients":[{"item":"Red onion","qty":"2","unit":""},{"item":"Chopped tomatoes","qty":"2","unit":"tin"}],"method":["Fry the onion for 5 mins.","Add the tomatoes and simmer for 20 mins."]}
+method: the cooking steps in order, as written, or [] if the photo doesn't show them.
 item: what you'd buy, British name, no preparation words. qty: a number as text or "". unit: g, kg, ml, l, tbsp, tsp, tin, pack, jar, bunch, clove, or "".
 If there is no recipe in the photo, reply with {"name":"","ingredients":[]}.`;
 

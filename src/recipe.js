@@ -76,7 +76,7 @@ function walk(node, depth = 0) {
   return null;
 }
 
-/** Recipe JSON-LD -> { name, serves, ingredientLines } */
+/** Recipe JSON-LD -> { name, serves, lines (ingredient lines), method (steps) } */
 export function fromJsonLd(r) {
   const yieldText = [].concat(r.recipeYield || []).map(String).join(' ');
   const serves = (yieldText.match(/\d+/) || [''])[0];
@@ -84,7 +84,42 @@ export function fromJsonLd(r) {
     name: decode(String(r.name || '').trim()),
     serves,
     lines: [].concat(r.recipeIngredient || []).map((x) => decode(String(x)).replace(/\s+/g, ' ').trim()).filter(Boolean),
+    method: methodSteps(r.recipeInstructions),
   };
+}
+
+/**
+ * schema.org recipeInstructions -> ["Heat the oven...", ...]. It can be one
+ * string, a list of strings, HowToStep objects, or HowToSections of steps.
+ */
+export function methodSteps(x, depth = 0) {
+  if (!x || depth > 4) return [];
+  if (typeof x === 'string') {
+    const text = stripHtml(x);
+    // One long string: split on new lines, or on "1." style numbering.
+    const parts = text.split(/\n+|(?:^|\s)(?=\d{1,2}[.)]\s)/).map(tidyStep).filter(Boolean);
+    return parts.length ? parts : [];
+  }
+  if (Array.isArray(x)) return x.flatMap((y) => methodSteps(y, depth + 1));
+  if (typeof x === 'object') {
+    if (x.itemListElement) return methodSteps(x.itemListElement, depth + 1);
+    const t = x.text || x.name || x.description;
+    return t ? [tidyStep(stripHtml(String(t)))].filter(Boolean) : [];
+  }
+  return [];
+}
+
+function stripHtml(s) {
+  return decode(String(s).replace(/<br\s*\/?>|<\/(p|li|div)>/gi, '\n').replace(/<[^>]+>/g, ' ')).replace(/[ \t]+/g, ' ');
+}
+
+function tidyStep(s) {
+  return String(s || '').replace(/^\s*(?:step\s*)?\d{1,2}\s*[.):-]?\s+/i, '').replace(/\s+/g, ' ').trim();
+}
+
+/** Steps from a model's answer: a list of strings, or one string. */
+export function cleanMethod(m) {
+  return methodSteps(Array.isArray(m) ? m.map(String) : m ? String(m) : '').slice(0, 40).map((s) => s.slice(0, 600));
 }
 
 /** Visible text of a page, roughly, for the model to read when there's no JSON-LD. */
@@ -143,7 +178,8 @@ Reply with ONLY JSON like {"name":"Veggie chilli","serves":"4","ingredients":[{"
 - Keep every ingredient, in order. Keep the recipe name short.`;
 
 const READ_PAGE_PROMPT = `Below is the text of a web page. If it contains a recipe, reply with ONLY JSON like
-{"name":"Veggie chilli","serves":"4","ingredients":[{"item":"Red onion","qty":"2","unit":""}]}
+{"name":"Veggie chilli","serves":"4","ingredients":[{"item":"Red onion","qty":"2","unit":""}],"method":["Fry the onion for 5 mins.","Add the beans and simmer."]}
+- method: the cooking steps in order, as written (shorten very long ones), or [] if there are none.
 - item: what you'd buy, British name, capitalised, no preparation words. qty: number as text or "". unit: g, kg, ml, l, tbsp, tsp, tin, pack, jar, bunch, clove, or "".
 If there is no recipe, reply with {"name":"","ingredients":[]}.`;
 
@@ -153,29 +189,40 @@ export function cleanRecipe(r, fallback = {}) {
     .map((i) => ({ item: String(i.item ?? i.name ?? '').trim(), qty: String(i.qty ?? i.quantity ?? '').trim(), unit: String(i.unit ?? '').trim() }))
     .filter((i) => i.item)
     .map((i) => ({ ...i, item: i.item.charAt(0).toUpperCase() + i.item.slice(1) }));
+  const method = cleanMethod(r?.method ?? r?.steps ?? r?.instructions);
   return {
     name: String(r?.name || fallback.name || '').trim().slice(0, 80),
     serves: String(r?.serves || fallback.serves || '').match(/\d+/)?.[0] || '',
     ingredients,
+    method: method.length ? method : fallback.method || [],
   };
 }
 
-/** A link -> { name, serves, link, ingredients } or throws with a reason a person can read. */
+/** Just the method of the recipe at a link (for recipes saved before methods were kept). [] if none. */
+export async function methodFromUrl(url, ai) {
+  const html = await fetchPage(url);
+  const ld = findJsonLdRecipe(html);
+  if (ld) return fromJsonLd(ld).method;
+  if (!ai) return [];
+  return cleanRecipe(await ai.json(READ_PAGE_PROMPT, pageText(html), { maxTokens: 3000 })).method;
+}
+
+/** A link -> { name, serves, link, ingredients, method } or throws with a reason a person can read. */
 export async function recipeFromUrl(url, ai) {
   const html = await fetchPage(url);
   const ld = findJsonLdRecipe(html);
   let recipe;
   if (ld) {
     const base = fromJsonLd(ld);
-    recipe = { name: base.name, serves: base.serves, ingredients: base.lines.map(parseIngredientLine) };
+    recipe = { name: base.name, serves: base.serves, ingredients: base.lines.map(parseIngredientLine), method: base.method };
     if (ai) {
       try {
         const tidy = cleanRecipe(await ai.json(TIDY_PROMPT, `Recipe: ${base.name}\nServes: ${base.serves}\n${base.lines.join('\n')}`, { maxTokens: 1500 }), base);
-        if (tidy.ingredients.length >= Math.ceil(base.lines.length / 2)) recipe = { ...tidy, name: base.name || tidy.name };
+        if (tidy.ingredients.length >= Math.ceil(base.lines.length / 2)) recipe = { ...tidy, name: base.name || tidy.name, method: base.method };
       } catch {} // the plain parse above is fine
     }
   } else if (ai) {
-    recipe = cleanRecipe(await ai.json(READ_PAGE_PROMPT, pageText(html), { maxTokens: 1500 }));
+    recipe = cleanRecipe(await ai.json(READ_PAGE_PROMPT, pageText(html), { maxTokens: 3000 }));
   } else {
     throw new Error("I couldn't find a recipe on that page");
   }

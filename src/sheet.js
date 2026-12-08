@@ -5,7 +5,9 @@
 //   Pantry:    Item   (things always in the cupboard, skipped from recipes)
 // Reads the Recipes, Ingredients, This Week and Staples tabs, and writes only
 // their plain-value columns (never a formula column) when saving a recipe or a
-// week's plan.
+// week's plan. Recipes column G holds the method, one step per line.
+
+const METHOD_COL = 'G';
 
 import { readFileSync } from 'node:fs';
 import { sheets as sheetsApi, auth as gauth } from '@googleapis/sheets';
@@ -41,6 +43,7 @@ export class SheetStore {
     if (requests.length) {
       await this.api.spreadsheets.batchUpdate({ spreadsheetId: this.id, requestBody: { requests } });
     }
+    const methodHead = titles.includes('Recipes') ? await this.get(`Recipes!${METHOD_COL}1`).catch(() => [['?']]) : [['?']];
     await this.api.spreadsheets.values.batchUpdate({
       spreadsheetId: this.id,
       requestBody: {
@@ -50,6 +53,7 @@ export class SheetStore {
           { range: `${q(HIST)}!A1:F1`, values: [HIST_HEADERS] },
           { range: `${q(PANTRY)}!A1`, values: [['Item (always in, so never added from recipes)']] },
           ...(newPantry ? [{ range: `${q(PANTRY)}!A2`, values: PANTRY_SEED.map((x) => [x]) }] : []),
+          ...(!methodHead[0]?.[0] ? [{ range: `Recipes!${METHOD_COL}1`, values: [['Method (one step per line)']] }] : []),
         ],
       },
     });
@@ -90,8 +94,24 @@ export class SheetStore {
   }
 
   async getRecipes() {
-    const rows = await this.get('Recipes!A2:C');
-    return rows.filter((r) => r[0] && r[1]).map(([id, name, serves]) => ({ id: String(id).trim(), name, serves }));
+    const rows = await this.get(`Recipes!A2:${METHOD_COL}`);
+    return rows.filter((r) => r[0] && r[1]).map(([id, name, serves = '', , link = '', , method = '']) => ({
+      id: String(id).trim(), name, serves: String(serves), link: String(link).trim(),
+      method: String(method).split('\n').map((s) => s.trim()).filter(Boolean),
+    }));
+  }
+
+  /** Save the method of a recipe already in the sheet (e.g. read later from its link). */
+  async saveMethod(id, steps) {
+    const ids = await this.get('Recipes!A2:A');
+    const i = ids.findIndex((r) => String(r[0] || '').trim().toUpperCase() === id.toUpperCase());
+    if (i === -1) return;
+    await this.api.spreadsheets.values.update({
+      spreadsheetId: this.id,
+      range: `Recipes!${METHOD_COL}${i + 2}`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [[steps.join('\n')]] },
+    });
   }
 
   async getIngredients() {
@@ -159,7 +179,7 @@ export class SheetStore {
    * Ingredients and the other grey columns are ARRAYFORMULAs, so they're left
    * empty. Returns the new ID (R006 after R005).
    */
-  async addRecipe({ name, serves = '', link = '', ingredients }) {
+  async addRecipe({ name, serves = '', link = '', ingredients, method = [] }) {
     const [ids, ingA] = await Promise.all([this.get('Recipes!A2:A'), this.get('Ingredients!A:A')]);
     const max = ids.map((r) => Number(String(r[0] || '').replace(/^R/i, ''))).filter((n) => Number.isFinite(n)).reduce((a, b) => Math.max(a, b), 0);
     const id = 'R' + String(max + 1).padStart(3, '0');
@@ -173,6 +193,7 @@ export class SheetStore {
         data: [
           { range: `Recipes!A${recipeRow}:C${recipeRow}`, values: [[id, name, num(serves)]] },
           { range: `Recipes!E${recipeRow}`, values: [[link]] },
+          { range: `Recipes!${METHOD_COL}${recipeRow}`, values: [[method.join('\n')]] },
           { range: `Ingredients!A${ingRow}:A${ingRow + ingredients.length - 1}`, values: ingredients.map(() => [id]) },
           {
             range: `Ingredients!C${ingRow}:E${ingRow + ingredients.length - 1}`,
