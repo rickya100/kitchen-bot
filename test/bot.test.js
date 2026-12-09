@@ -205,7 +205,7 @@ test('add strips "to the list"', async () => {
 
 // ---- New features ------------------------------------------------------------
 
-import { normalise, dayName } from '../src/understand.js';
+import { normalise, dayName, systemPrompt } from '../src/understand.js';
 import { inPantry, pickDinners, recentRecipeIds } from '../src/plan.js';
 import { findJsonLdRecipe, fromJsonLd, parseIngredientLine, findUrl, cleanRecipe } from '../src/recipe.js';
 import { parseNudge, nudgeDue } from '../src/nudge.js';
@@ -223,7 +223,7 @@ test('plain English goes to the text model only when no command matches', async 
   assert.match(await bot.handleText("we're out of eggs", 'Alexandra'), /Added: Eggs/);
   assert.equal(store.list[0].by, 'Alexandra');
   assert.equal(await bot.handleText('what time are you home?', 'Rich'), null);
-  assert.match(await bot.handleText('Basil can you sing', 'Rich'), /didn't catch that/);
+  assert.match(await bot.handleText('Basil can you sing', 'Rich'), /didn't quite catch that/);
   await bot.handleText('list', 'Rich');
   assert.equal(ai.calls, 3, 'fixed commands never call the model');
 });
@@ -232,7 +232,7 @@ test('model failure: quiet unless Basil was named', async () => {
   const ai = fakeAI({ 'hmm': new Error('quota'), 'basil hmm': new Error('quota') });
   const { bot } = mk([], { ai });
   assert.equal(await bot.handleText('hmm', 'Rich'), null);
-  assert.match(await bot.handleText('Basil, hmm', 'Rich'), /offline/);
+  assert.match(await bot.handleText('Basil, hmm', 'Rich'), /wits have wandered off/);
 });
 
 test('plain-English "done" asks before clearing', async () => {
@@ -561,4 +561,37 @@ test('a recipe link keeps the method when saved', async () => {
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('Basil chats for a bit, then is told to steer back to food', async () => {
+  const systems = [];
+  const ai = { async json(system, user) { systems.push(system); return { action: 'chat', reply: `Reply to ${user}`, small_talk: user !== 'how long for rice?' }; } };
+  let t = new Date('2026-12-07T19:00:00Z').getTime();
+  const store = new FakeStore();
+  const bot = new KitchenBot({ store, vision: {}, ai, now: () => new Date(t) });
+  assert.equal(await bot.handleText('Basil how are you?', 'Alexandra'), 'Reply to how are you?');
+  assert.match(systems[0], /No need to mention food yet/);
+  assert.match(systems[0], /addressed to YOU/);
+  await bot.handleText('Basil any plans for the weekend?', 'Alexandra');
+  assert.match(systems[1], /already made one small-talk reply/);
+  await bot.handleText('Basil tell me a joke', 'Rich');
+  assert.match(systems[2], /2 small-talk replies in a row.*steer back to food/s);
+  // A food question resets it.
+  await bot.handleText('how long for rice?', 'Rich', { toBasil: true });
+  await bot.handleText('Basil how was your day?', 'Rich');
+  assert.match(systems[4], /No need to mention food yet/);
+  // So does an hour's quiet.
+  await bot.handleText('Basil nice weather', 'Rich');
+  t += 2 * 60 * 60 * 1000;
+  await bot.handleText('Basil still here?', 'Rich');
+  assert.match(systems[6], /No need to mention food yet/);
+});
+
+test('the prompt gives Basil his character but keeps working replies plain', () => {
+  const s = systemPrompt({ today: 'Wednesday 9 December 2026' });
+  assert.match(s, /dry, understated British wit/);
+  assert.match(s, /never quote films/);
+  assert.doesNotMatch(s, /addressed to YOU/);
+  assert.deepEqual(normalise({ action: 'chat', reply: 'Hello', small_talk: true }), { action: 'chat', reply: 'Hello', smallTalk: true });
+  assert.deepEqual(normalise({ action: 'chat', reply: 'Hello', small_talk: false }), { action: 'chat', reply: 'Hello' });
 });

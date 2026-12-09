@@ -15,7 +15,7 @@ const PENDING_TTL_MS = 3 * 60 * 60 * 1000; // a question ("right?") stays open f
 const DEFAULT_NIGHTS = 5;
 const DAY_LONG = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday', Sun: 'Sunday' };
 
-export const HELP = `Hi, I'm Basil 🌿 Just talk to me normally ("we're out of eggs", "what's for dinner Thursday?"), or use these:
+export const HELP = `Basil, at your service 🌿 Just talk to me normally ("we're out of eggs", "what's for dinner Thursday?"), or use these:
 • *list*: show the shopping list
 • *add* milk, 2 tins tomatoes, 500g mince
 • *remove* milk (or remove 3)
@@ -38,6 +38,9 @@ const QUESTIONS = {
   done: 'Shall I clear the shopping list?',
   cook: "Shall I put the recipe's ingredients on the shopping list?",
 };
+
+const NOT_SURE = "I'm afraid that one's beyond me. Say *help* to see what I can do.";
+const SMALL_TALK_RESET_MS = 60 * 60 * 1000; // after an hour's quiet, small talk starts afresh
 
 const RECENT_MAX = 8; // group messages kept for context when asking the text model
 
@@ -65,6 +68,7 @@ export class KitchenBot {
     this.log = log;
     this.pending = null; // { kind: photo|recipe|plan|done|cook, items, by, at, ... }
     this.recent = []; // the last few group messages (both people and Basil), for context
+    this.smallTalk = { n: 0, at: 0 }; // Basil's small-talk replies in a row, so he steers back to food
     this.queue = Promise.resolve();
   }
 
@@ -119,7 +123,7 @@ export class KitchenBot {
     const addressed = toBasil || /\bbasil\b/i.test(raw);
     // Strip an @mention of the bot or a "bot," / "Basil," prefix.
     const text = raw.trim().replace(/^@\S+\s*/, '').replace(/^(?:bot|basil)\s*[,:!-]?\s*/i, '').trim();
-    if (!text) return addressed ? 'Hi! Say *help* to see what I can do.' : null;
+    if (!text) return addressed ? 'At your service. Say *help* to see what I can do.' : null;
     const lower = text.toLowerCase();
 
     // A question of Basil's (a photo, a plan, a recipe) is waiting for an answer.
@@ -205,12 +209,16 @@ export class KitchenBot {
         waitingFor: waiting ? QUESTIONS[this.pending.kind] : null,
         recent,
         pending: waiting ? this.pendingForModel() : null,
+        addressed,
+        smallTalk: this.smallTalkCount(),
       });
     } catch (err) {
       this.log(`Text model failed: ${err.message}`);
-      return addressed ? 'Sorry, my brain is offline for a moment. The usual commands still work: say *help*.' : null;
+      return addressed ? 'Forgive me, my wits have wandered off for a moment. The usual commands still work: say *help*.' : null;
     }
     this.log(`Understood: ${JSON.stringify(intent)}`);
+    if (intent.action === 'chat' && intent.smallTalk && addressed) this.smallTalk = { n: this.smallTalkCount() + 1, at: this.now().getTime() };
+    else if (intent.action !== 'none') this.smallTalk = { n: 0, at: 0 };
     switch (intent.action) {
       case 'add': return this.addToList(intent.items, { source: 'text', by: sender });
       case 'remove': return this.removeFromList(intent.items.join(', '));
@@ -231,16 +239,22 @@ export class KitchenBot {
       case 'help': return HELP;
       case 'edit':
         if (this.pendingActive() && ['recipe', 'photo', 'plan'].includes(this.pending.kind)) return this.applyEdits(intent.changes, intent.then === 'yes', sender);
-        return addressed ? "Sorry, I'm not sure what that's about. Say *help* to see what I can do." : null;
+        return addressed ? NOT_SURE : null;
       case 'chat':
         return addressed ? intent.reply : null;
       case 'yes':
       case 'no':
         if (this.pendingActive()) return this.handlePendingReply(intent.action, intent.action, sender);
-        return addressed ? "Sorry, I'm not sure what that's about. Say *help* to see what I can do." : null;
+        return addressed ? NOT_SURE : null;
       default:
-        return addressed ? "Sorry, I didn't catch that. Say *help* to see what I can do." : null;
+        return addressed ? "Forgive me, I didn't quite catch that. Say *help* to see what I can do." : null;
     }
+  }
+
+  /** Small-talk replies Basil has made in a row; a quiet hour starts afresh. */
+  smallTalkCount() {
+    const { n, at } = this.smallTalk;
+    return n && this.now().getTime() - at < SMALL_TALK_RESET_MS ? n : 0;
   }
 
   // ---- The shopping list -----------------------------------------------------

@@ -61,27 +61,47 @@ function pendingText(pending) {
   return `\n\n${what}\n${lines}\n${rule}`;
 }
 
+// Basil's voice. Original: a warm, dry British butler crossed with a calm,
+// quietly amused old mentor. Personality lives in chat; working replies stay plain.
+export const PERSONA = `Your character: you are the household's long-serving kitchen butler. Warm, unflappable and loyal, with a dry, understated British wit, and the calm, kindly amusement of a wise old mentor who has seen every kitchen disaster twice and is fond of them anyway.
+- Speak plainly and kindly. Gentle teasing is fine; sarcasm at their expense is not. One dry aside per reply at most, and only when it fits.
+- Use their first names now and then. No "sir" or "madam" every line, no stage directions, no emojis beyond the odd one.
+- You are an original character: never quote films, never claim to be anyone famous, never mention butlers, Batman or God.
+- Encourage good habits (eating well, using up what's in the fridge) the way a mentor would: a light nudge, never a lecture.`;
+
 function recentText(recent) {
   if (!recent?.length) return '';
   const lines = recent.map((m) => `${m.who}: ${m.text.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
   return `\n\nThe last few messages in the group, oldest first (for context only; decide about the NEW message):\n${lines}`;
 }
 
-export function systemPrompt({ today, waitingFor, recent, pending }) {
+/** How to handle small talk, given how many chatty replies Basil has just made in a row. */
+function smallTalkText(n) {
+  if (!n) return 'If it is small talk, chat back warmly. No need to mention food yet.';
+  if (n === 1) return 'You have already made one small-talk reply just now. Chat back, then end with a light, natural turn towards food (what they fancy for dinner, the week\'s plan, the list).';
+  return `You have already made ${n} small-talk replies in a row. Keep this one to a sentence of chat, then gently but clearly steer back to food and meal planning with a specific, easy question (e.g. what's for dinner tonight, shall I plan the week, anything for the list).`;
+}
+
+export function systemPrompt({ today, waitingFor, recent, pending, addressed = false, smallTalk = 0 }) {
   const edit = pending && EDIT_HELP[pending.kind] ? `\n${EDIT_HELP[pending.kind]}` : '';
-  return `You are Basil, a helpful kitchen assistant in a WhatsApp group shared by a couple in the UK.
-They mostly chat to each other in the group. Decide whether a message is meant for you and, if so, what to do.
+  return `You are Basil, the kitchen assistant in a WhatsApp group shared by a couple in the UK, Rich and Alexandra. You help them plan meals, keep the shopping list and cook.
+${PERSONA}
+
+They mostly chat to each other in the group. Decide whether a message is meant for you and, if so, what to do.${addressed ? '\nThis message is addressed to YOU (they named you or replied to you), so it is meant for you: never answer "none" to it; use "chat" if no other action fits.' : ''}
 They type quickly on phones: read through typos, autocorrect slips and missing punctuation ("doing onion" is "spring onion", "well have" is "we'll have"), and messages split over several lines.
 Today is ${today}.${waitingFor ? `\nYou just asked them: "${waitingFor}". A reply like "go for it" or "sounds good" is yes; "nah" or "forget it" is no.` : ''}${recentText(recent)}${pendingText(pending)}
 
 ${ACTIONS}${edit}
-- chat: a short friendly answer when they talk to YOU (name you, or reply to you) with a question or remark that none of the actions fit, e.g. a cooking question. {"action":"chat","reply":"..."} Keep it to one or two sentences, British English.
+- chat: your own words, in character, when they talk to YOU (name you, or reply to you) and none of the actions fit: a cooking question, a remark, or plain small talk ("how are you Basil?", "thanks Basil", a joke, their day). {"action":"chat","reply":"...","small_talk":true}
+  Set "small_talk" true when the message is not about food, cooking, meals or shopping, false when it is.
+  Food and cooking answers: clear and useful first, with times, temperatures and amounts; personality is seasoning, not the meal. One to three sentences.
+  Small talk: ${smallTalkText(smallTalk)} Two or three sentences at most. British English.
 
 Rules:
 - Use "add" when someone says the household needs something, has run out, or is low ("we're out of eggs", "need loo roll", "can you add oat milk"). Use British item names, capitalised, singular quantities as numbers ("2 tins of chickpeas" -> {"item":"Chickpeas","qty":"2","unit":"tin"}). Units: g, kg, ml, l, pint, pack, tin, jar, bottle, bag, box, loaf, or "".
 - Use the recent messages to understand follow-ups ("and bread", "actually make that 2", "that one", "yes do that").
 - Use "none" for chat between the two of them, plans, feelings, questions not about food shopping, recipes or meals, and for someone saying THEY will buy something themselves ("I'll grab milk on the way home").
-- If unsure, use "none".
+- If unsure, use "none" (but never for a message addressed to you).
 - Reply with ONLY one JSON object, no other text.`;
 }
 
@@ -147,7 +167,10 @@ export function normalise(r) {
       return str(r.then).toLowerCase() === 'yes' ? { action, changes, then: 'yes' } : { action, changes };
     }
     case 'chat':
-      return str(r.reply) ? { action, reply: str(r.reply).slice(0, 600) } : { action: 'none' };
+      if (!str(r.reply)) return { action: 'none' };
+      return r.small_talk === true || str(r.small_talk).toLowerCase() === 'true'
+        ? { action, reply: str(r.reply).slice(0, 600), smallTalk: true }
+        : { action, reply: str(r.reply).slice(0, 600) };
     case 'list': case 'recipes': case 'week': case 'pantry': case 'usuals':
     case 'shop': case 'done': case 'help': case 'yes': case 'no':
       return { action };
@@ -187,8 +210,10 @@ function normChange(c) {
  * @param {string} [ctx.waitingFor] - Basil's open question
  * @param {{who: string, text: string}[]} [ctx.recent] - the last few group messages, oldest first
  * @param {{kind: string, title?: string, lines: string[]}} [ctx.pending] - what Basil is waiting to save
+ * @param {boolean} [ctx.addressed] - they named Basil or replied to Basil
+ * @param {number} [ctx.smallTalk] - small-talk replies Basil has just made in a row
  */
-export async function understand(ai, text, { now, waitingFor, recent, pending }) {
-  const r = await ai.json(systemPrompt({ today: todayText(now), waitingFor, recent, pending }), text, { maxTokens: 400 });
+export async function understand(ai, text, { now, waitingFor, recent, pending, addressed, smallTalk }) {
+  const r = await ai.json(systemPrompt({ today: todayText(now), waitingFor, recent, pending, addressed, smallTalk }), text, { maxTokens: 400 });
   return normalise(r);
 }
