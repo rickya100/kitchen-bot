@@ -3,6 +3,9 @@
 //   Next Shop: Item | Qty | Unit | From | Added by | Added at
 //   History:   Shopped | Item | Qty | Unit | From | Added by
 //   Pantry:    Item   (things always in the cupboard, skipped from recipes)
+//   Desserts:  same columns as Recipes, IDs D001... (puddings, cakes, bakes).
+//              Their ingredients go in Ingredients like any recipe's. Kept
+//              apart so the weekly dinner plan never picks a dessert.
 // Reads the Recipes, Ingredients, This Week and Staples tabs, and writes only
 // their plain-value columns (never a formula column) when saving a recipe or a
 // week's plan. Recipes column G holds the method, one step per line.
@@ -17,6 +20,8 @@ const HIST = 'History';
 const NEXT_HEADERS = ['Item', 'Qty', 'Unit', 'From', 'Added by', 'Added at'];
 const HIST_HEADERS = ['Shopped', 'Item', 'Qty', 'Unit', 'From', 'Added by'];
 const PANTRY = 'Pantry';
+const DESSERTS = 'Desserts';
+const DESSERT_HEADERS = ['Dessert ID', 'Dessert', 'Serves', 'Tags', 'Link or notes', 'Notes', 'Method (one step per line)'];
 // Things nearly every kitchen has in; the household can change the tab.
 const PANTRY_SEED = ['Salt', 'Black pepper', 'Olive oil', 'Vegetable oil', 'Water'];
 
@@ -38,7 +43,7 @@ export class SheetStore {
     const { data } = await this.api.spreadsheets.get({ spreadsheetId: this.id, fields: 'properties.title,sheets.properties.title' });
     const titles = data.sheets.map((s) => s.properties.title);
     const requests = [];
-    for (const t of [NEXT, HIST, PANTRY]) if (!titles.includes(t)) requests.push({ addSheet: { properties: { title: t, gridProperties: { frozenRowCount: 1 } } } });
+    for (const t of [NEXT, HIST, PANTRY, DESSERTS]) if (!titles.includes(t)) requests.push({ addSheet: { properties: { title: t, gridProperties: { frozenRowCount: 1 } } } });
     const newPantry = !titles.includes(PANTRY);
     if (requests.length) {
       await this.api.spreadsheets.batchUpdate({ spreadsheetId: this.id, requestBody: { requests } });
@@ -52,6 +57,7 @@ export class SheetStore {
           { range: `${q(NEXT)}!A1:F1`, values: [NEXT_HEADERS] },
           { range: `${q(HIST)}!A1:F1`, values: [HIST_HEADERS] },
           { range: `${q(PANTRY)}!A1`, values: [['Item (always in, so never added from recipes)']] },
+          { range: `${q(DESSERTS)}!A1:G1`, values: [DESSERT_HEADERS] },
           ...(newPantry ? [{ range: `${q(PANTRY)}!A2`, values: PANTRY_SEED.map((x) => [x]) }] : []),
           ...(!methodHead[0]?.[0] ? [{ range: `Recipes!${METHOD_COL}1`, values: [['Method (one step per line)']] }] : []),
         ],
@@ -93,8 +99,18 @@ export class SheetStore {
     });
   }
 
+  /** Main recipes (the Recipes tab): the ones the weekly plan picks from. */
   async getRecipes() {
-    const rows = await this.get(`Recipes!A2:${METHOD_COL}`);
+    return this.readRecipeTab('Recipes');
+  }
+
+  /** Desserts (the Desserts tab): found and cooked like recipes, never planned as dinners. */
+  async getDesserts() {
+    return (await this.readRecipeTab(q(DESSERTS)).catch(() => [])).map((r) => ({ ...r, dessert: true }));
+  }
+
+  async readRecipeTab(tab) {
+    const rows = await this.get(`${tab}!A2:${METHOD_COL}`);
     return rows.filter((r) => r[0] && r[1]).map(([id, name, serves = '', , link = '', , method = '']) => ({
       id: String(id).trim(), name, serves: String(serves), link: String(link).trim(),
       method: String(method).split('\n').map((s) => s.trim()).filter(Boolean),
@@ -103,12 +119,13 @@ export class SheetStore {
 
   /** Save the method of a recipe already in the sheet (e.g. read later from its link). */
   async saveMethod(id, steps) {
-    const ids = await this.get('Recipes!A2:A');
+    const tab = /^D/i.test(id) ? q(DESSERTS) : 'Recipes';
+    const ids = await this.get(`${tab}!A2:A`);
     const i = ids.findIndex((r) => String(r[0] || '').trim().toUpperCase() === id.toUpperCase());
     if (i === -1) return;
     await this.api.spreadsheets.values.update({
       spreadsheetId: this.id,
-      range: `Recipes!${METHOD_COL}${i + 2}`,
+      range: `${tab}!${METHOD_COL}${i + 2}`,
       valueInputOption: 'RAW',
       requestBody: { values: [[steps.join('\n')]] },
     });
@@ -177,12 +194,15 @@ export class SheetStore {
    * Adds a recipe to Recipes (A ID, B name, C serves, E link) and its
    * ingredients to Ingredients (A ID, C ingredient, D qty, E unit). Column B of
    * Ingredients and the other grey columns are ARRAYFORMULAs, so they're left
-   * empty. Returns the new ID (R006 after R005).
+   * empty. Returns the new ID (R006 after R005). A dessert goes in the
+   * Desserts tab instead, as D001, D002...
    */
-  async addRecipe({ name, serves = '', link = '', ingredients, method = [] }) {
-    const [ids, ingA] = await Promise.all([this.get('Recipes!A2:A'), this.get('Ingredients!A:A')]);
-    const max = ids.map((r) => Number(String(r[0] || '').replace(/^R/i, ''))).filter((n) => Number.isFinite(n)).reduce((a, b) => Math.max(a, b), 0);
-    const id = 'R' + String(max + 1).padStart(3, '0');
+  async addRecipe({ name, serves = '', link = '', ingredients, method = [], dessert = false }) {
+    const tab = dessert ? q(DESSERTS) : 'Recipes';
+    const prefix = dessert ? 'D' : 'R';
+    const [ids, ingA] = await Promise.all([this.get(`${tab}!A2:A`), this.get('Ingredients!A:A')]);
+    const max = ids.map((r) => Number(String(r[0] || '').replace(/^[RD]/i, ''))).filter((n) => Number.isFinite(n)).reduce((a, b) => Math.max(a, b), 0);
+    const id = prefix + String(max + 1).padStart(3, '0');
     const recipeRow = ids.length + 2;
     const ingRow = Math.max(ingA.length + 1, 2);
     const num = (x) => (x !== '' && !isNaN(x) ? Number(x) : x);
@@ -191,9 +211,9 @@ export class SheetStore {
       requestBody: {
         valueInputOption: 'RAW',
         data: [
-          { range: `Recipes!A${recipeRow}:C${recipeRow}`, values: [[id, name, num(serves)]] },
-          { range: `Recipes!E${recipeRow}`, values: [[link]] },
-          { range: `Recipes!${METHOD_COL}${recipeRow}`, values: [[method.join('\n')]] },
+          { range: `${tab}!A${recipeRow}:C${recipeRow}`, values: [[id, name, num(serves)]] },
+          { range: `${tab}!E${recipeRow}`, values: [[link]] },
+          { range: `${tab}!${METHOD_COL}${recipeRow}`, values: [[method.join('\n')]] },
           { range: `Ingredients!A${ingRow}:A${ingRow + ingredients.length - 1}`, values: ingredients.map(() => [id]) },
           {
             range: `Ingredients!C${ingRow}:E${ingRow + ingredients.length - 1}`,

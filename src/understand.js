@@ -7,10 +7,11 @@ const ACTIONS = `Actions (pick exactly one):
 - remove: take things off the list (bought, not needed). {"action":"remove","items":["eggs"]}
 - list: show the shopping list.
 - recipes: show all recipes.
+- desserts: show the saved desserts / puddings.
 - search: find recipes that use an ingredient. {"action":"search","ingredient":"tofu"}
 - cook: SHOPPING for named recipes: put their ingredients on the shopping list ("add the chilli stuff to the list", "we're doing R002 this week, get what we need"). {"action":"cook","recipes":["chilli","R002"]}
 - show_recipe: they want to SEE a saved recipe to cook it now: the amounts, ratios or method ("how do we make pancakes?", "pancake recipe please", "let's cook the fish pie", "what goes in the chilli", "how much flour for pancakes"). {"action":"show_recipe","recipe":"pancakes","serves":2} (serves only if they say how many people)
-- plan: suggest dinners for the week. {"action":"plan","nights":5} (nights only if they say a number)
+- plan: suggest dinners for the week (from the main recipes only, never desserts). {"action":"plan","nights":5} (nights only if they say a number)
 - dinner: what is planned for a day. {"action":"dinner","day":"Thu"} (Mon..Sun, "today" or "tomorrow")
 - week: show the whole week's dinner plan.
 - pantry: show the things we always keep in.
@@ -31,6 +32,7 @@ const EDIT_HELP = {
     {"op":"have","n":4}                       keep it in the recipe but they already HAVE it at home, so don't put it on the shopping list
     {"op":"add","item":"Lemon","qty":"1","unit":""}  a new ingredient
     {"op":"rename","name":"Mum's fish pie"}   a new name for the recipe
+    {"op":"dessert","on":true}                it's a dessert / pudding: keep it with the desserts ({"op":"dessert","on":false} if they say it's a main, not a dessert)
   Add "then":"yes" if the same message also says to go ahead and save it.`,
   photo: `- edit: change the shopping items Basil read from a photo, before adding them. {"action":"edit","changes":[...]}
   Changes, by the item's number in the list above:
@@ -48,7 +50,7 @@ function pendingText(pending) {
   if (!pending) return '';
   const lines = (pending.lines || []).map((l, i) => `${i + 1}. ${l}`).join('\n');
   const what = {
-    recipe: `Basil has just shown them a recipe${pending.title ? ` called "${pending.title}"` : ''} and asked whether to save it, or fix it first:`,
+    recipe: `Basil has just shown them a ${pending.dessert ? 'dessert ' : ''}recipe${pending.title ? ` called "${pending.title}"` : ''} and asked whether to save it${pending.dessert ? ' with the desserts' : ''}, or fix it first:`,
     photo: 'Basil has just read a photo and asked whether to add these items to the shopping list, or fix them first:',
     plan: 'Basil has just suggested these dinners for the week and asked whether to use them:',
   }[pending.kind];
@@ -85,6 +87,7 @@ function smallTalkText(n) {
 export function systemPrompt({ today, waitingFor, recent, pending, addressed = false, smallTalk = 0 }) {
   const edit = pending && EDIT_HELP[pending.kind] ? `\n${EDIT_HELP[pending.kind]}` : '';
   return `You are Basil, the kitchen assistant in a WhatsApp group shared by a couple in the UK, Rich and Alexandra. You help them plan meals, keep the shopping list and cook.
+Their saved recipes are in two lists: main recipes (dinners) and desserts (puddings, cakes, bakes). Weekly dinner plans only ever use the main recipes, but desserts can be shown and cooked like any recipe ("how do I make the muffins" is show_recipe).
 ${PERSONA}
 
 They mostly chat to each other in the group. Decide whether a message is meant for you and, if so, what to do.${addressed ? '\nThis message is addressed to YOU (they named you or replied to you), so it is meant for you: never answer "none" to it; use "chat" if no other action fits.' : ''}
@@ -171,7 +174,7 @@ export function normalise(r) {
       return r.small_talk === true || str(r.small_talk).toLowerCase() === 'true'
         ? { action, reply: str(r.reply).slice(0, 600), smallTalk: true }
         : { action, reply: str(r.reply).slice(0, 600) };
-    case 'list': case 'recipes': case 'week': case 'pantry': case 'usuals':
+    case 'list': case 'recipes': case 'desserts': case 'week': case 'pantry': case 'usuals':
     case 'shop': case 'done': case 'help': case 'yes': case 'no':
       return { action };
     default:
@@ -195,6 +198,8 @@ function normChange(c) {
       return { op, n, item: item ? cap(item) : '', qty: c.qty === undefined ? undefined : str(c.qty), unit: c.unit === undefined ? undefined : str(c.unit) };
     case 'add':
       return item ? { op, item: cap(item), qty: str(c.qty), unit: str(c.unit) } : null;
+    case 'dessert':
+      return { op, on: !(c.on === false || str(c.on).toLowerCase() === 'false') };
     case 'rename':
       return str(c.name) ? { op, name: str(c.name).replace(/^["']|["']$/g, '') } : null;
     case 'swap':

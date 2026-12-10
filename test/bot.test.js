@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseItem, parseItems, mergeItems, findRow } from '../src/parse.js';
 import { parseListReply } from '../src/vision/prompt.js';
-import { KitchenBot, ingredientQuery, cookQuery, scaleQty } from '../src/commands.js';
+import { KitchenBot, ingredientQuery, cookQuery, scaleQty, recipeId, isDessertWord } from '../src/commands.js';
 
 class FakeStore {
   constructor() {
@@ -594,4 +594,99 @@ test('the prompt gives Basil his character but keeps working replies plain', () 
   assert.doesNotMatch(s, /addressed to YOU/);
   assert.deepEqual(normalise({ action: 'chat', reply: 'Hello', small_talk: true }), { action: 'chat', reply: 'Hello', smallTalk: true });
   assert.deepEqual(normalise({ action: 'chat', reply: 'Hello', small_talk: false }), { action: 'chat', reply: 'Hello' });
+});
+
+// ---- Desserts ----------------------------------------------------------------
+
+const withDesserts = (opts = {}) => {
+  const made = mk([], opts);
+  const { store } = made;
+  store.desserts = [{ id: 'D001', name: 'Blueberry muffins', serves: '12', link: '', method: ['Mix.', 'Bake 20 mins at 200C.'] }];
+  store.ingredients.push({ recipeId: 'D001', ingredient: 'Blueberries', qty: '150', unit: 'g' }, { recipeId: 'D001', ingredient: 'Self-raising flour', qty: '300', unit: 'g' });
+  store.getDesserts = async () => store.desserts;
+  store.addRecipe = async (r) => { store.saved.push(r); return r.dessert ? 'D002' : 'R006'; };
+  return made;
+};
+
+test('recipeId and isDessertWord', () => {
+  assert.equal(recipeId('3'), 'R003');
+  assert.equal(recipeId('r12'), 'R012');
+  assert.equal(recipeId('d2'), 'D002');
+  assert.equal(recipeId('muffins'), null);
+  assert.ok(isDessertWord('recipe dessert'));
+  assert.ok(isDessertWord('Pudding!'));
+  assert.ok(isDessertWord('one for afters'));
+  assert.ok(!isDessertWord('recipe'));
+  assert.ok(!isDessertWord("it's not a dessert"));
+});
+
+test('a link sent as "recipe dessert" is saved to the desserts', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<script type="application/ld+json">{"@type":"Recipe","name":"Brownies","recipeYield":"16","recipeIngredient":["200g dark chocolate","3 eggs"]}</script>', { headers: { 'content-type': 'text/html' } });
+  try {
+    const { bot, store } = withDesserts();
+    const r = await bot.handleText('recipe dessert https://example.com/brownies', 'Alexandra');
+    assert.match(r, /Found a dessert: \*Brownies\*/);
+    assert.match(r, /Save it to the desserts\?/);
+    const saved = await bot.handleText('yes', 'Alexandra');
+    assert.equal(store.saved[0].dessert, true);
+    assert.match(saved, /Saved to the desserts as D002 Brownies/);
+    // "pudding" works too, and a plain link is a main recipe.
+    assert.match(await bot.handleText('pudding https://example.com/brownies', 'Rich'), /desserts\?/);
+    await bot.handleText('no', 'Rich');
+    assert.match(await bot.handleText('https://example.com/brownies', 'Rich'), /Save it to the recipes\?/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a photo captioned "pudding" is read as a dessert recipe', async () => {
+  const { bot, store } = withDesserts({ recipe: { name: 'Sticky toffee pudding', serves: '6', ingredients: [{ item: 'Dates', qty: '200', unit: 'g' }] } });
+  const r = await bot.handleImage(Buffer.from(''), 'image/jpeg', 'pudding', 'Alexandra');
+  assert.match(r, /Found a dessert: \*Sticky toffee pudding\*/);
+  await bot.handleText('yes', 'Alexandra');
+  assert.equal(store.saved[0].dessert, true);
+});
+
+test('"it\'s a dessert" / "it\'s a main" moves a waiting recipe', async () => {
+  const { bot, store } = withDesserts({ recipe: { name: 'Muffins', ingredients: [{ item: 'Flour', qty: '300', unit: 'g' }] } });
+  assert.match(await bot.handleImage(Buffer.from(''), 'image/jpeg', 'recipe', 'Rich'), /Save it to the recipes\?/);
+  const r = await bot.handleText("it's a dessert", 'Rich');
+  assert.match(r, /moved it to the desserts/);
+  assert.match(r, /Save it to the desserts\?/);
+  assert.match(await bot.handleText("it's a main, not a dessert", 'Rich'), /Save it to the recipes\?/);
+  await bot.handleText('dessert', 'Rich');
+  await bot.handleText('yes', 'Rich');
+  assert.equal(store.saved[0].dessert, true);
+});
+
+test('the weekly plan never picks a dessert', async () => {
+  const { bot, store } = withDesserts();
+  const r = await bot.handleText('plan 7', 'Rich');
+  assert.doesNotMatch(r, /muffin|D00/i);
+  await bot.handleText('yes', 'Rich');
+  assert.ok(store.week.every((w) => !/^D/.test(w.id)));
+  assert.ok(!store.list.some((i) => i.item === 'Blueberries'));
+});
+
+test('desserts can still be found, listed and cooked', async () => {
+  const { bot, store } = withDesserts();
+  const cook = await bot.handleText('how do I make muffins?', 'Alexandra');
+  assert.match(cook, /🍰 \*Blueberry muffins\* \(D001, serves 12\)/);
+  assert.match(cook, /Blueberries \(150g\)/);
+  assert.match(cook, /2\. Bake 20 mins/);
+  assert.equal(store.list.length, 0);
+  assert.match(await bot.handleText('recipes', 'Rich'), /🍰 Desserts:\nD001 Blueberry muffins/);
+  assert.match(await bot.handleText('desserts', 'Rich'), /D001 Blueberry muffins/);
+  assert.match(await bot.handleText('recipes with blueberries', 'Rich'), /D001 Blueberry muffins 🍰/);
+  assert.match(await bot.handleText('cook d1', 'Rich'), /Blueberry muffins/);
+  // Buying for a dessert is fine; it just isn't planned as a dinner.
+  await bot.handleText('this week D001', 'Rich');
+  assert.ok(store.list.some((i) => i.item === 'Blueberries'));
+});
+
+test('the model can mark a waiting recipe as a dessert', () => {
+  assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'dessert', on: true }] }), { action: 'edit', changes: [{ op: 'dessert', on: true }] });
+  assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'dessert', on: 'false' }] }).changes[0], { op: 'dessert', on: false });
+  assert.deepEqual(normalise({ action: 'desserts' }), { action: 'desserts' });
 });

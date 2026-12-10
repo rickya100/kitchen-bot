@@ -21,10 +21,11 @@ export const HELP = `Basil, at your service 🌿 Just talk to me normally ("we'r
 • *remove* milk (or remove 3)
 • *plan this week*: I suggest 5 dinners from your recipes
 • *week*: this week's dinners
-• *recipes*: show recipe IDs
+• *recipes*: show recipe IDs (*desserts* for just the puddings)
 • *recipes with* tofu: recipes that use an ingredient
 • *cook* pancakes (or "how do we make pancakes?"): show the recipe and method, nothing added to the list. *cook pancakes for 2* scales it
 • *this week* R003 R007: add those recipes' ingredients to the list
+• Desserts: send a link or photo with "dessert" or "pudding" and I'll keep it with the desserts. I'll make them for you any time, but never plan one as a dinner
 • *usuals*: add the ticked usual buys
 • *pantry*: things you always have in (I skip them from recipes)
 • *shop*: tell Rich the list is ready for Tesco
@@ -132,11 +133,12 @@ export class KitchenBot {
       if (r !== undefined) return r;
     }
 
-    const fixed = await this.fixedCommand(text, lower, sender);
-    if (fixed !== undefined) return fixed;
-
+    // A link first, so "recipe dessert <link>" isn't read as "recipe <name>".
     const url = findUrl(text);
     if (url) return this.importRecipeLink(url, text, sender);
+
+    const fixed = await this.fixedCommand(text, lower, sender);
+    if (fixed !== undefined) return fixed;
 
     return this.plainEnglish(text, sender, addressed, recent);
   }
@@ -160,6 +162,7 @@ export class KitchenBot {
     }
 
     if (/^(?:(?:show|list|see|all|our)(?:\s+(?:me|us))?\s+)?(?:(?:all|the|our)\s+)?recipes?$/i.test(lower)) return this.showRecipes();
+    if (/^(?:(?:show|list|see|all|our)(?:\s+(?:me|us))?\s+)?(?:(?:all|the|our)\s+)?(?:desserts?|puddings?|puds)$/i.test(lower)) return this.showDesserts();
 
     const q = ingredientQuery(text);
     if (q) return this.searchRecipes(q);
@@ -224,6 +227,7 @@ export class KitchenBot {
       case 'remove': return this.removeFromList(intent.items.join(', '));
       case 'list': return this.showList();
       case 'recipes': return this.showRecipes();
+      case 'desserts': return this.showDesserts();
       case 'search': return this.searchRecipes(intent.ingredient);
       case 'cook': return this.addRecipes(intent.recipes.join(', '), sender);
       case 'show_recipe': return this.showRecipe(intent.recipe, intent.serves);
@@ -327,17 +331,36 @@ export class KitchenBot {
 
   // ---- Recipes ---------------------------------------------------------------
 
+  /** Desserts (never planned as dinners), or [] if the store has none. */
+  async getDesserts() {
+    return this.store.getDesserts ? (await this.store.getDesserts()).map((r) => ({ ...r, dessert: true })) : [];
+  }
+
+  /** Main recipes and desserts together, for finding and cooking (not for planning). */
+  async allRecipes() {
+    const [mains, desserts] = await Promise.all([this.store.getRecipes(), this.getDesserts()]);
+    return mains.concat(desserts);
+  }
+
   async showRecipes() {
-    const recipes = await this.store.getRecipes();
-    if (!recipes.length) return 'No recipes in the sheet yet. Send me a recipe link to add one.';
-    return 'Recipes:\n' + recipes.map((r) => `${r.id} ${r.name}`).join('\n') + '\n\nSay e.g. "this week R001 R003".';
+    const [recipes, desserts] = await Promise.all([this.store.getRecipes(), this.getDesserts()]);
+    if (!recipes.length && !desserts.length) return 'No recipes in the sheet yet. Send me a recipe link to add one.';
+    let out = recipes.length ? 'Recipes:\n' + recipes.map((r) => `${r.id} ${r.name}`).join('\n') : 'No main recipes yet.';
+    if (desserts.length) out += '\n\n🍰 Desserts:\n' + desserts.map((r) => `${r.id} ${r.name}`).join('\n');
+    return out + '\n\nSay e.g. "this week R001 R003", or "cook" and a name to see how it\'s made.';
+  }
+
+  async showDesserts() {
+    const desserts = await this.getDesserts();
+    if (!desserts.length) return 'No desserts saved yet. Send me a link or a photo and say "dessert" or "pudding" with it, and I\'ll keep it with the desserts.';
+    return '🍰 Desserts:\n' + desserts.map((r) => `${r.id} ${r.name}`).join('\n') + `\n\nSay e.g. "cook ${desserts[0].name.toLowerCase()}" for the recipe.`;
   }
 
   /** "recipes with tofu": list recipes whose ingredients (or name) mention every search term. */
   async searchRecipes(query) {
     const terms = splitItems(query).map(words).filter((t) => t.length);
     if (!terms.length) return null;
-    const [recipes, ingredients] = await Promise.all([this.store.getRecipes(), this.store.getIngredients()]);
+    const [recipes, ingredients] = await Promise.all([this.allRecipes(), this.store.getIngredients()]);
     const hits = recipes.filter((r) => {
       const id = r.id.toUpperCase();
       const texts = ingredients.filter((i) => i.recipeId.toUpperCase() === id).map((i) => i.ingredient);
@@ -346,27 +369,27 @@ export class KitchenBot {
     });
     const label = query.trim();
     if (!hits.length) return `No recipes with ${label} in the sheet. Say "recipes" to see them all.`;
-    return `Recipes with ${label} (${hits.length}):\n` + hits.map((r) => `${r.id} ${r.name}`).join('\n') +
+    return `Recipes with ${label} (${hits.length}):\n` + hits.map((r) => `${r.id} ${r.name}${r.dessert ? ' 🍰' : ''}`).join('\n') +
       `\n\nSay e.g. "this week ${hits[0].id}" to add the ingredients.`;
   }
 
   async addRecipes(arg, sender) {
-    const recipes = await this.store.getRecipes();
+    const recipes = await this.allRecipes();
     const chosen = [];
     const unknown = [];
     const tokens = arg.split(/[\s,]+/).filter(Boolean);
-    const allIds = tokens.every((t) => /^r?\d{1,4}$/i.test(t) || /^and$/i.test(t));
+    const allIds = tokens.every((t) => recipeId(t) || /^and$/i.test(t));
     if (allIds) {
       for (const t of tokens) {
         if (/^and$/i.test(t)) continue;
-        const id = 'R' + t.replace(/^r/i, '').padStart(3, '0');
+        const id = recipeId(t);
         const r = recipes.find((x) => x.id.toUpperCase() === id);
         r ? chosen.push(r) : unknown.push(t);
       }
     } else {
       for (const name of splitItems(arg)) {
-        if (/^r?\d{1,4}$/i.test(name)) {
-          const r = recipes.find((x) => x.id.toUpperCase() === 'R' + name.replace(/^r/i, '').padStart(3, '0'));
+        if (recipeId(name)) {
+          const r = recipes.find((x) => x.id.toUpperCase() === recipeId(name));
           r ? chosen.push(r) : unknown.push(name);
           continue;
         }
@@ -388,10 +411,8 @@ export class KitchenBot {
   /** Recipes matching a name or ID ("pancakes", "R006", "6"), best first. */
   findRecipes(recipes, query) {
     const q = query.trim();
-    if (/^r?\d{1,4}$/i.test(q)) {
-      const id = 'R' + q.replace(/^r/i, '').padStart(3, '0');
-      return recipes.filter((r) => r.id.toUpperCase() === id);
-    }
+    const id = recipeId(q);
+    if (id) return recipes.filter((r) => r.id.toUpperCase() === id);
     const n = norm(q.replace(/^(?:the|our|my|some|a|an)\s+/i, ''));
     if (n.length < 2) return [];
     const exact = recipes.filter((r) => norm(r.name) === n);
@@ -408,7 +429,7 @@ export class KitchenBot {
    * quietIfMissing and no recipe matches.
    */
   async showRecipe(query, serves, { quietIfMissing = false } = {}) {
-    const recipes = await this.store.getRecipes();
+    const recipes = await this.allRecipes();
     const hits = this.findRecipes(recipes, query);
     if (!hits.length) {
       if (quietIfMissing) return undefined;
@@ -434,7 +455,7 @@ export class KitchenBot {
     const servesText = serves && base > 0 && serves !== base ? `, scaled for ${serves} (the recipe serves ${base})` : base > 0 ? `, serves ${base}` : '';
     if (serves && !(base > 0)) this.log(`Can't scale ${r.id}: no "serves" in the sheet`);
 
-    const out = [`🍳 *${r.name}* (${r.id}${servesText})`];
+    const out = [`${r.dessert ? '🍰' : '🍳'} *${r.name}* (${r.id}${servesText})`];
     if (ingredients.length) {
       out.push('', '*You need:*', ...ingredients.map((i) => `• ${formatItem({ item: i.ingredient, qty: scaleQty(i.qty, factor), unit: i.unit })}`));
     } else out.push('', 'No ingredients saved for this one yet.');
@@ -569,7 +590,8 @@ export class KitchenBot {
   // ---- New recipes from a link or a photo --------------------------------------
 
   async importRecipeLink(url, text, sender) {
-    const asked = /\brecipe|save|add\b/i.test(text) || text.trim() === url;
+    const dessert = isDessertWord(text.replace(url, ' '));
+    const asked = dessert || /\brecipe|save|add\b/i.test(text) || text.trim() === url;
     let recipe;
     try {
       recipe = await recipeFromUrl(url, this.ai);
@@ -577,18 +599,21 @@ export class KitchenBot {
       this.log(`Recipe link ${url}: ${err.message}`);
       return asked ? `Sorry, I couldn't get a recipe from that link (${err.message}). You can send a photo of it with the caption "recipe" instead.` : null;
     }
-    return this.offerRecipe(recipe, sender);
+    return this.offerRecipe(recipe, sender, { dessert });
   }
 
-  offerRecipe(recipe, sender) {
-    this.pending = { kind: 'recipe', items: recipe.ingredients, have: [], recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '', method: recipe.method || [] }, by: sender, at: this.now().getTime() };
-    return this.recipeSummary('📖 Found');
+  offerRecipe(recipe, sender, { dessert = false } = {}) {
+    this.pending = { kind: 'recipe', items: recipe.ingredients, have: [], recipe: { name: recipe.name, serves: recipe.serves, link: recipe.link || '', method: recipe.method || [], dessert }, by: sender, at: this.now().getTime() };
+    return this.recipeSummary(dessert ? '🍰 Found a dessert:' : '📖 Found');
   }
 
   recipeSummary(title) {
     const { recipe, items } = this.pending;
     const steps = recipe.method?.length ? `\n(Method: ${recipe.method.length} step${recipe.method.length === 1 ? '' : 's'}, saved with it. Say "cook ${recipe.name.toLowerCase()}" any time to see it.)` : '';
-    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${this.pendingLines().map((l, i) => `${i + 1}. ${l}`).join('\n')}${steps}\n\nSave it to the recipes? Reply *yes*, or just tell me what to change ("oat milk instead", "no chives", "we've got cheese", "call it Mum's pie"), or *no*.`;
+    const where = recipe.dessert
+      ? 'Save it to the desserts? (It won\'t be planned as a dinner.) Reply *yes*, or just tell me what to change ("no nuts", "call it Gran\'s crumble", "it\'s a main, not a dessert")'
+      : 'Save it to the recipes? Reply *yes*, or just tell me what to change ("oat milk instead", "no chives", "we\'ve got cheese", "call it Mum\'s pie", "it\'s a dessert")';
+    return `${title} *${recipe.name}*${recipe.serves ? ` (serves ${recipe.serves})` : ''}:\n${this.pendingLines().map((l, i) => `${i + 1}. ${l}`).join('\n')}${steps}\n\n${where}, or *no*.`;
   }
 
   /** The waiting items as text, with "got it" on recipe ingredients they already have. */
@@ -603,7 +628,7 @@ export class KitchenBot {
   pendingForModel() {
     const p = this.pending;
     if (!['recipe', 'photo', 'plan'].includes(p.kind)) return null;
-    return { kind: p.kind, title: p.recipe?.name, lines: this.pendingLines() };
+    return { kind: p.kind, title: p.recipe?.name, dessert: !!p.recipe?.dessert, lines: this.pendingLines() };
   }
 
   async saveRecipe(p, sender) {
@@ -611,7 +636,8 @@ export class KitchenBot {
     const have = (p.have || []).filter((h) => p.items.some((i) => norm(i.item) === norm(h)));
     this.pending = { kind: 'cook', recipe: { id, name: p.recipe.name }, have, by: sender, at: this.now().getTime() };
     const leaving = have.length ? ` I'll leave out ${joinAnd(have)} as you've got ${have.length > 1 ? 'them' : 'it'}.` : '';
-    return `✅ Saved as ${id} ${p.recipe.name} (${p.items.length} ingredients).\nShall I put the ingredients on the shopping list?${leaving} Reply *yes* or *no*.`;
+    const saved = p.recipe.dessert ? `✅ Saved to the desserts as ${id} ${p.recipe.name}` : `✅ Saved as ${id} ${p.recipe.name}`;
+    return `${saved} (${p.items.length} ingredients).\nShall I put the ingredients on the shopping list?${leaving} Reply *yes* or *no*.`;
   }
 
   async cookSaved(p, sender) {
@@ -624,7 +650,8 @@ export class KitchenBot {
   // ---- Photos --------------------------------------------------------------
 
   async _handleImage(buffer, mimeType, caption, sender) {
-    if (/\brecipe\b/i.test(caption || '')) return this.readRecipePhoto(buffer, mimeType, sender);
+    const dessert = isDessertWord(caption);
+    if (dessert || /\brecipe\b/i.test(caption || '')) return this.readRecipePhoto(buffer, mimeType, sender, { dessert });
     let items;
     try {
       items = await this.vision.readList(buffer, mimeType);
@@ -642,7 +669,7 @@ export class KitchenBot {
     return `Got it:\n${numbered(items)}\n\nRight? Reply *yes* to add them, or fix it first: "3 butter", "drop 2", "also cheese", "no" to cancel.`;
   }
 
-  async readRecipePhoto(buffer, mimeType, sender) {
+  async readRecipePhoto(buffer, mimeType, sender, { dessert = false } = {}) {
     let recipe;
     try {
       recipe = cleanRecipe(await this.vision.readRecipe(buffer, mimeType));
@@ -650,7 +677,7 @@ export class KitchenBot {
       return `Sorry, I couldn't read a recipe in that photo (${err.message}).`;
     }
     if (!recipe.ingredients.length) return "Sorry, I couldn't see a recipe's ingredients in that photo. Try a closer shot of the ingredients list.";
-    return this.offerRecipe({ ...recipe, name: recipe.name || 'New recipe' }, sender);
+    return this.offerRecipe({ ...recipe, name: recipe.name || 'New recipe' }, sender, { dessert });
   }
 
   // ---- Answers to Basil's questions -----------------------------------------------
@@ -736,6 +763,12 @@ export class KitchenBot {
   simpleEdit(text) {
     const p = this.pending;
     let m;
+    if (p.kind === 'recipe' && /^(?:(?:it'?s|its|it is|this is|save it|put it|file it|keep it)\s+)?(?:(?:as|in|to|with|under)\s+)?(?:an?\s+|the\s+)?(?:desserts?|puddings?|pud|afters|sweet)(?:\s+(?:one|tab|recipe|please))?[.!]*$/i.test(text)) {
+      return [{ op: 'dessert', on: true }];
+    }
+    if (p.kind === 'recipe' && /^(?:(?:it'?s|its|it is|this is|save it|put it|keep it)\s+)?(?:(?:as|in|to|with|under)\s+)?(?:an?\s+|the\s+)?(?:not an?\s+(?:dessert|pudding)|mains?|main meal|main course|dinner|tea)(?:,?\s+not an?\s+(?:dessert|pudding))?(?:\s+(?:one|recipe|please))?[.!]*$/i.test(text)) {
+      return [{ op: 'dessert', on: false }];
+    }
     if (p.kind === 'recipe' && (m = text.match(/^(?:call it|name it|rename(?: it)?(?: to)?|name|title)\s*:?\s+(.+)$/i))) {
       return [{ op: 'rename', name: m[1].trim().replace(/^["']|["']$/g, '') }];
     }
@@ -771,11 +804,15 @@ export class KitchenBot {
     const have = [];
     const added = [];
     const drop = new Set();
+    const notes = [];
     for (const c of changes) {
       const i = c.n - 1;
       const valid = Number.isInteger(i) && i >= 0 && i < items.length;
       if (c.op === 'rename' && p.kind === 'recipe') {
         p.recipe.name = c.name;
+      } else if (c.op === 'dessert' && p.kind === 'recipe') {
+        if (!!p.recipe.dessert !== c.on) notes.push(c.on ? 'moved it to the desserts' : 'made it a main recipe, not a dessert');
+        p.recipe.dessert = c.on;
       } else if (c.op === 'change' && valid) {
         const before = items[i];
         const after = { item: c.item || before.item, qty: c.qty ?? before.qty ?? '', unit: c.unit ?? before.unit ?? '' };
@@ -805,7 +842,6 @@ export class KitchenBot {
 
     if (thenAccept && items.length) return this.acceptPending(sender);
 
-    const notes = [];
     if (changed.length) notes.push(`changed ${changed.join(', ')}`);
     if (dropped.length) notes.push(`taken out ${joinAnd(dropped)}`);
     if (have.length) notes.push(`kept ${joinAnd(have)} in the recipe but you've got ${have.length > 1 ? 'them' : 'it'}, so ${have.length > 1 ? 'they' : 'it'} won't go on the shopping list`);
@@ -863,6 +899,17 @@ export class KitchenBot {
     parts.push('Want dinner ideas for the week? Say *plan this week*.');
     return parts.join('\n');
   }
+}
+
+/** "R3", "r003", "3" -> "R003"; "D2" -> "D002"; anything else -> null. */
+export function recipeId(t) {
+  const m = String(t || '').trim().match(/^([rd])?(\d{1,4})$/i);
+  return m ? (m[1] || 'R').toUpperCase() + m[2].padStart(3, '0') : null;
+}
+
+/** True if a caption or message says the recipe is a dessert ("recipe dessert", "pudding"). */
+export function isDessertWord(text) {
+  return /\b(?:desserts?|puddings?|puds?|afters)\b/i.test(String(text || '')) && !/\bnot\s+(?:an?\s+)?(?:dessert|pudding)/i.test(String(text || ''));
 }
 
 /** A quantity times a factor, rounded to something you can measure. */
