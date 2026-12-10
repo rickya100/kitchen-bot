@@ -163,6 +163,7 @@ In the Kitchen group:
 | `pantry`, `pantry add rice`, `pantry remove rice` | Things you always have in (the **Pantry** tab; starts with salt, black pepper, olive oil, vegetable oil, water). Recipes never add these to the list |
 | *(a recipe link)* | "Found Veggie chilli (serves 4): 1. … Save it?" Reply **yes** to save it as the next recipe ID, or fix it first: `3 garlic`, `drop 2`, `also lemon`, `call it Mum's chilli`, `no` |
 | *(cookbook photo with the caption "recipe")* | The same, from the photo |
+| `recipe dessert <link>`, `pudding <link>`, or a photo captioned "dessert" / "pudding" | Saved to the **Desserts** tab (IDs D001, D002...). `desserts` lists them, `cook muffins` shows one, but `plan this week` never picks a dessert. Say "it's a dessert" or "it's a main" before saving to move a recipe |
 | `shop` | Says the list is ready |
 | `done` | After the shop: saves the list to History and clears it |
 | `help` | Shows the commands |
