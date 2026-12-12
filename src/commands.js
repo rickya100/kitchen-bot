@@ -6,6 +6,7 @@
 // goes to the text model, which says whether the message is for Basil and what
 // to do; if the model is off or fails, the bot just stays quiet as before.
 
+import { summary as tescoSummary } from './tesco/summary.js';
 import { parseItems, mergeItems, findRow, numbered, formatItem, norm, splitItems, parseItem } from './parse.js';
 import { understand, dayName } from './understand.js';
 import { findUrl, recipeFromUrl, cleanRecipe, methodFromUrl } from './recipe.js';
@@ -29,7 +30,7 @@ export const HELP = `Basil, at your service 🌿 Just talk to me normally ("we'r
 • Desserts: send a link or photo with "dessert" or "pudding" and I'll keep it with the desserts. I'll make them for you any time, but never plan one as a dinner
 • *usuals*: add the ticked usual buys
 • *pantry*: things you always have in (I skip them from recipes)
-• *shop*: tell Rich the list is ready for Tesco
+• *shop*: fill the Tesco basket from the list (you check out)
 • *done*: after the shop, clear the list (saved to History)
 Send a photo of the fridge note, a recipe link, or a cookbook photo with the caption "recipe".`;
 
@@ -57,14 +58,20 @@ export class KitchenBot {
    * @param {object} deps.vision  - readList(buffer, mimeType) -> [{item, qty, unit}], readRecipe(buffer, mimeType)
    * @param {object} [deps.ai]    - json(system, user) -> object; null to only use fixed commands
    * @param {string} [deps.shopperName] - who fills the basket (shown on "shop")
+   * @param {object} [deps.tesco] - fill(list) -> {added, notFound, failed}: Basil fills the Tesco trolley
+   *                                 in Chrome on the phone (src/tesco). null = Rich asks Claude instead
+   * @param {(text: string) => Promise} [deps.announce] - post to the group later (the basket result)
    * @param {() => Date} [deps.now]
    * @param {() => number} [deps.rand]
    */
-  constructor({ store, vision, ai = null, shopperName = 'Rich', now = () => new Date(), rand = Math.random, log = () => {} }) {
+  constructor({ store, vision, ai = null, tesco = null, announce = async () => {}, shopperName = 'Rich', now = () => new Date(), rand = Math.random, log = () => {} }) {
     this.store = store;
     this.vision = vision;
     this.ai = ai;
     this.shopperName = shopperName;
+    this.tesco = tesco;
+    this.announce = announce;
+    this.tescoRun = null; // the running basket fill, if any
     this.now = now;
     this.rand = rand;
     this.log = log;
@@ -349,7 +356,28 @@ export class KitchenBot {
   async shop() {
     const list = await this.store.getList();
     if (!list.length) return 'The list is empty, nothing to shop for yet.';
-    return `✅ List is ready: ${list.length} item${list.length === 1 ? '' : 's'}.\n${this.shopperName}, open the Claude project and say "fill the Tesco basket from Next Shop". Claude fills the basket, you check out.`;
+    const ready = `✅ List is ready: ${list.length} item${list.length === 1 ? '' : 's'}.`;
+    if (!this.tesco) return `${ready}\n${this.shopperName}, open the Claude project and say "fill the Tesco basket from Next Shop". Claude fills the basket, you check out.`;
+    if (this.tescoRun) return "🛒 I'm already filling the Tesco basket. I'll say here when it's done.";
+    this.tescoRun = this.fillTesco(list).finally(() => { this.tescoRun = null; });
+    const mins = Math.max(2, Math.round(list.length * 0.4));
+    return `${ready}\n🛒 Filling the Tesco basket now. It takes about ${mins} minutes, and I'll post here when it's done. ${this.shopperName} checks out and pays.`;
+  }
+
+  /** Runs in the background after "shop"; posts the result to the group. */
+  async fillTesco(list) {
+    let text;
+    try {
+      const res = await this.tesco.fill(list);
+      text = tescoSummary(res, list.length, this.shopperName);
+    } catch (err) {
+      this.log('Tesco basket failed:', err.message);
+      text = err.name === 'SignedOut' || /sign-in/i.test(err.message)
+        ? `🛒 Tesco has signed me out, so the basket isn't filled. ${this.shopperName}, open Chrome on the Basil phone, sign in at tesco.com (tick "remember me"), then say *shop* again.`
+        : `🛒 I couldn't fill the Tesco basket: ${err.message}. ${this.shopperName} can ask Claude in the project instead.`;
+    }
+    this.remember('Basil', text);
+    await this.announce(text);
   }
 
   async clearList() {

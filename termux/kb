@@ -86,6 +86,33 @@ case "${1:-help}" in
     fi
     ;;
 
+  tesco)
+    shift
+    if [ "$#" -gt 0 ]; then node scripts/tesco.js "$@"; exit $?; fi
+    command -v adb >/dev/null || { echo "Installing adb..."; pkg install -y android-tools || exit 1; }
+    if ! node scripts/tesco.js >/dev/null 2>&1; then
+      cat <<'STEPS'
+Basil fills the Tesco basket by driving Chrome on this phone. One-time setup:
+ 1. Settings > Developer options: make sure USB debugging is ON, then turn on
+    Wireless debugging (connect to your home Wi-Fi first).
+ 2. Tap "Wireless debugging" > "Pair device with pairing code". Keep that
+    pop-up open (use split screen, or note the numbers quickly).
+STEPS
+      read -r -p "Pairing port (the number after the colon, e.g. 37123): " pport
+      read -r -p "Six-digit pairing code: " pcode
+      adb pair "127.0.0.1:$pport" "$pcode" || { echo "Pairing failed. Try kb tesco again."; exit 1; }
+    fi
+    node scripts/tesco.js || exit 1
+    if ! grep -q '^TESCO=phone' .env; then
+      read -r -p "Turn on: \"shop\" fills the Tesco basket from this phone? [Y/n] " a
+      if [ "$a" != n ] && [ "$a" != N ]; then
+        sed -i '/^#* *TESCO=/d' .env; echo 'TESCO=phone' >> .env
+        echo "On. Say \"shop\" in the group to try it."
+        if running; then stop >/dev/null; start; fi
+      fi
+    fi
+    ;;
+
   settings)
     ${EDITOR:-nano} .env
     if running; then stop >/dev/null; start; fi
@@ -103,6 +130,8 @@ kb update        get the latest version now (it also updates itself every hour)
 kb check         test the Google Sheet and Cloudflare
 kb check photo   read the newest photo from the camera, as a test
 kb settings      edit settings (.env), then restart
+kb tesco         set up (or check) Basil filling the Tesco basket in Chrome
+kb tesco milk    show what Basil would pick for milk (adds nothing)
 HELP
     ;;
 esac
