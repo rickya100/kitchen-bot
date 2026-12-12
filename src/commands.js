@@ -19,6 +19,7 @@ export const HELP = `Basil, at your service 🌿 Just talk to me normally ("we'r
 • *list*: show the shopping list
 • *add* milk, 2 tins tomatoes, 500g mince
 • *remove* milk (or remove 3)
+• *change* 3 to oat milk x2 (or "make the bananas 6", "swap milk for oat milk")
 • *plan this week*: I suggest 5 dinners from your recipes
 • *week*: this week's dinners
 • *recipes*: show recipe IDs (*desserts* for just the puddings)
@@ -161,6 +162,12 @@ export class KitchenBot {
       return this.removeFromList(m[1]);
     }
 
+    const edit = listEdit(text);
+    if (edit) {
+      const r = await this.changeOnList([edit], { quietIfMissing: !/^\d+$/.test(edit.target) });
+      if (r !== undefined) return r;
+    }
+
     if (/^(?:(?:show|list|see|all|our)(?:\s+(?:me|us))?\s+)?(?:(?:all|the|our)\s+)?recipes?$/i.test(lower)) return this.showRecipes();
     if (/^(?:(?:show|list|see|all|our)(?:\s+(?:me|us))?\s+)?(?:(?:all|the|our)\s+)?(?:desserts?|puddings?|puds)$/i.test(lower)) return this.showDesserts();
 
@@ -225,6 +232,7 @@ export class KitchenBot {
     switch (intent.action) {
       case 'add': return this.addToList(intent.items, { source: 'text', by: sender });
       case 'remove': return this.removeFromList(intent.items.join(', '));
+      case 'change': return (await this.changeOnList(intent.changes, { quietIfMissing: !addressed })) ?? null;
       case 'list': return this.showList();
       case 'recipes': return this.showRecipes();
       case 'desserts': return this.showDesserts();
@@ -292,6 +300,49 @@ export class KitchenBot {
     const parts = [];
     if (removed.length) parts.push(`Removed: ${removed.map((r) => r.item).join(', ')}.`);
     if (missing.length) parts.push(`Couldn't find: ${missing.join(', ')}. Say "list" to see the numbers.`);
+    return parts.join(' ');
+  }
+
+  /**
+   * Change rows already on the list: a new name, a new amount, or both.
+   * Each change: { target: "14" or "bananas", item?, qty?, unit? } (undefined = keep).
+   * With quietIfMissing, returns undefined when no named item is found, so ordinary
+   * chat that happens to start with "change" isn't answered.
+   */
+  async changeOnList(changes, { quietIfMissing = false } = {}) {
+    const list = await this.store.getList();
+    const done = [];
+    const missing = [];
+    for (const c of changes) {
+      const target = String(c.target || '').trim();
+      const i = /^\d+$/.test(target) ? Number(target) - 1 : findByName(list, target);
+      if (i < 0 || i >= list.length) {
+        missing.push(target);
+        continue;
+      }
+      const old = list[i];
+      const row = { ...old };
+      if (c.item) row.item = c.item;
+      if (c.qty !== undefined) {
+        row.qty = c.qty;
+        row.unit = c.unit !== undefined ? c.unit : (c.item || !KEEP_UNITS.has(old.unit) ? '' : old.unit);
+      } else if (c.unit !== undefined) {
+        row.unit = c.unit;
+      }
+      list[i] = row;
+      done.push(`${i + 1}. ${formatItem(old)} is now ${formatItem(row)}`);
+    }
+    if (!done.length && quietIfMissing) return undefined;
+    if (done.length) await this.store.saveList(list);
+    const parts = [];
+    if (done.length) parts.push(`Changed: ${done.join('; ')}.`);
+    if (missing.length) {
+      const nums = missing.filter((t) => /^\d+$/.test(t));
+      const names = missing.filter((t) => !/^\d+$/.test(t));
+      if (nums.length) parts.push(`There's no ${nums.join(' or ')} on the list (it has ${list.length}).`);
+      if (names.length) parts.push(`Couldn't find: ${names.join(', ')}.`);
+      parts.push('Say "list" to see the numbers.');
+    }
     return parts.join(' ');
   }
 
@@ -783,9 +834,9 @@ export class KitchenBot {
       if (i === -1) i = p.items.findIndex((r) => q.length >= 3 && norm(r.item).includes(q));
       return i === -1 ? null : [{ op: 'drop', n: i + 1 }];
     }
-    if ((m = text.match(/^(\d+)\s*(?:is|=|:|should be|->|to)?\s+(.+)$/i))) {
+    if ((m = text.match(/^(?:(?:change|replace|swap|make|set)\s+)?(\d+)\s*(?:is|=|:|should be|->|to|with|for)?\s+(.+)$/i))) {
       const n = Number(m[1]);
-      if (n >= 1 && n <= p.items.length) return [{ op: 'change', n, ...parseItem(m[2]) }];
+      if (n >= 1 && n <= p.items.length) return [{ op: 'change', n, ...parseItem(m[2].replace(/^["'“‘]+|["'”’]+$/g, '')) }];
     }
     if ((m = text.match(/^(?:also|plus|and)\s+(.+)$/is))) {
       return parseItems(m[1]).map((it) => ({ op: 'add', ...it }));
@@ -955,6 +1006,69 @@ function joinAnd(xs) {
 function skippedNote(skipped) {
   if (!skipped.length) return '';
   return ` Left out (always in): ${skipped.join(', ')}. Say "add ${skipped[0].toLowerCase()}" if you're low.`;
+}
+
+// When only a number is given ("make the bread 2"), these units still make sense; g, kg, l etc. don't.
+const KEEP_UNITS = new Set(['pack', 'tin', 'jar', 'bottle', 'bag', 'box', 'loaf', 'pint']);
+
+/** A list row by name, matching whole words only ("pasta" finds "Fresh pasta", not "Pastry"). Index or -1. */
+function findByName(list, query) {
+  const q = words(String(query).replace(/^(?:the|our|that|those|these)\s+/i, ''));
+  if (!q.length) return -1;
+  let i = list.findIndex((r) => words(r.item).join(' ') === q.join(' '));
+  if (i === -1) i = list.findIndex((r) => containsWords(words(r.item), q));
+  return i;
+}
+
+const QTY_WORDS = { a: '1', an: '1', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', twelve: '12', dozen: '12' };
+
+/**
+ * What a list item should become: "oat milk x2" -> { item, qty }, "6" / "x2" /
+ * "2 packs" -> just the amount. undefined fields mean "keep as it is".
+ */
+export function newValue(value) {
+  const v = value.trim().replace(/^["'“‘]+|["'”’.!]+$/g, '').trim();
+  const q = v.match(/^(?:x\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|dozen)(?:\s*x)?(?:\s*([a-z]+))?(?:\s+(?:of them|of those|please))?$/i);
+  if (q) {
+    const qty = /^\d/.test(q[1]) ? q[1] : QTY_WORDS[q[1].toLowerCase()];
+    if (!q[2]) return { qty };
+    if (/^dozen$/i.test(q[2])) return { qty: String(Number(qty) * 12) };
+    const unit = parseItem(`1 ${q[2]} x`).unit; // known unit words only
+    if (unit) return { qty, unit };
+  }
+  const it = parseItem(v);
+  if (!it.item) return null;
+  return { item: it.item, qty: it.qty || undefined, unit: it.unit || undefined };
+}
+
+/**
+ * A plain change to the shopping list, or null:
+ *   "change 14 to little Freddie fruit oat pouch x2", "replace the milk with oat milk",
+ *   "swap pasta for rice", "make 3 x2", "make the bananas 6", "14 should be oat pouches",
+ *   "rename 5 to Greek yoghurt", "set 2 to 3 packs".
+ * Returns { target, item?, qty?, unit? }; target is the list number or a name.
+ */
+export function listEdit(text) {
+  const s = text.trim().replace(/\s+/g, ' ').replace(/[.!]+$/, '').replace(/,?\s+(?:please|pls|plz|thanks|ta)$/i, '');
+  const num = '(?:(?:item|number|no\\.?|#)\\s*)?';
+  let m;
+  if ((m = s.match(new RegExp(`^(change|replace|swap|switch|rename|update|edit|correct|amend|make|set)\\s+${num}(.+?)\\s+(?:to|with|for|into|=|->|→)\\s+(.+)$`, 'i')))) {
+    const target = m[2].trim();
+    // "make"/"set" only with a number: "make pasta with pesto" is cooking talk.
+    if (/^(make|set)$/i.test(m[1]) && !/^\d+$/.test(target)) return null;
+    const v = newValue(m[3]);
+    return v ? { target, ...v } : null;
+  }
+  if ((m = s.match(new RegExp(`^${num}(\\d+)\\s+(?:should be|should say|needs to be|=|->|→)\\s+(.+)$`, 'i')))) {
+    const v = newValue(m[2]);
+    return v ? { target: m[1], ...v } : null;
+  }
+  // "make 3 x2", "make the bananas 6": just an amount, no "to".
+  if ((m = s.match(/^(?:make|set)\s+(?:(?:item|number|#)\s*)?(\d+|(?:the|our)\s+[a-z][a-z ]*?)\s+((?:x\s*)?\d+(?:\.\d+)?(?:\s*[a-z]+)?)$/i))) {
+    const v = newValue(m[2]);
+    return v && v.qty !== undefined && !v.item ? { target: m[1], ...v } : null;
+  }
+  return null;
 }
 
 /** Lower-case words, each without a plural ending, so "Tomatoes" matches "tomato". */
