@@ -4,10 +4,12 @@
 
 import { ensureChrome } from './adb.js';
 import { Tab } from './cdp.js';
+import { norm } from '../parse.js';
 
 const SEARCH = 'https://www.tesco.com/groceries/en-GB/search?query=';
 const TROLLEY = 'https://www.tesco.com/groceries/en-GB/trolley';
 const MAX_CHOICES = 8;
+const PRODUCT = 'https://www.tesco.com/shop/en-GB/products/';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class SignedOut extends Error {
@@ -73,7 +75,8 @@ function clickAdd(id, more) {
 // ---- Choosing a product -----------------------------------------------------
 
 const PICK_SYSTEM = `You pick products for a family's Tesco online shop.
-Given one shopping-list item and numbered Tesco search results, choose the result that best matches what a UK family means: the plain, everyday version, a sensible standard pack, Tesco own brand or a mainstream brand at a middling price. Avoid multipacks, party sizes, baby or pet products, and anything that's clearly a different thing.
+Given one shopping-list item and numbered Tesco search results, choose the result that best matches what a UK family means: the plain, everyday version, a sensible standard pack, Tesco own brand or a mainstream brand at a middling price. If the item says what we like (e.g. "we like: semi-skimmed"), follow that first.
+Avoid multipacks, party sizes, baby or pet products, and anything that's clearly a different thing.
 Then say how many of that product to add so the list quantity is covered (usually 1; e.g. "6 eggs" with a 6-pack = 1, "2 tins" = 2, "500 g mince" with a 500 g pack = 1).
 Reply with JSON only: {"pick": <number of the result, or 0 if none fit>, "count": <1-6>}`;
 
@@ -87,7 +90,7 @@ export function defaultCount(row) {
 async function choose(ai, row, tiles) {
   const fallback = { index: tiles.findIndex((t) => t.canAdd), count: defaultCount(row) };
   if (!ai) return fallback;
-  const want = [row.qty, row.unit, row.item].filter(Boolean).join(' ');
+  const want = [row.qty, row.unit, row.item].filter(Boolean).join(' ') + (row.preferred ? ` (we like: ${row.preferred})` : '');
   const options = tiles.map((t, i) => `${i + 1}. ${t.name} — ${t.price}${t.unitPrice ? ` (${t.unitPrice})` : ''}${t.offer ? ` [${t.offer}]` : ''}${t.canAdd ? '' : ' [unavailable]'}`).join('\n');
   try {
     const r = await ai.json(PICK_SYSTEM, `List item: ${want}\n\nResults:\n${options}`, { maxTokens: 60 });
@@ -101,36 +104,92 @@ async function choose(ai, row, tiles) {
   }
 }
 
+// ---- What we usually buy ----------------------------------------------------
+
+/** The entry for this list item in rows of {item, ...}, matching loosely ("Eggs" = "egg"). */
+export function lookup(rows, item) {
+  const n = norm(item);
+  return (rows || []).find((r) => norm(r.item) === n) || null;
+}
+
+/** What to type in Tesco's search box: the preferred product if it names the item, else both. */
+export function searchQuery(item, preferred) {
+  if (!preferred) return item;
+  const p = norm(preferred);
+  const words = norm(item).split(' ').filter((w) => w.length > 2);
+  return words.length && words.every((w) => p.includes(w)) ? preferred : `${preferred} ${item}`;
+}
+
+const BASE = { g: ['g', 1], kg: ['g', 1000], ml: ['ml', 1], l: ['ml', 1000], litre: ['ml', 1000], '': ['', 1], each: ['', 1] };
+
+/** How many packs of a saved product cover the list quantity. */
+export function packCount(row, saved) {
+  const n = Number(row.qty);
+  const size = Number(saved?.packSize);
+  const a = BASE[String(row.unit || '').toLowerCase()];
+  const b = BASE[String(saved?.packUnit || '').toLowerCase()];
+  if (n > 0 && size > 0 && a && b && a[0] === b[0]) return Math.min(6, Math.max(1, Math.ceil((n * a[1]) / (size * b[1]) - 1e-9)));
+  return defaultCount(row);
+}
+
 // ---- The run ----------------------------------------------------------------
 
 /**
  * @param {object} o
  * @param {Array<{item,qty,unit}>} o.list
+ * @param {Array<{item,product,link,packSize,packUnit}>} [o.known] - Tesco Products tab: what we bought before
+ * @param {Array<{item,preferred}>} [o.preferred] - "preferred product" hints from Staples and Ingredients
  * @param {object} [o.ai] - json(system, user) for choosing products; null = first result
- * @returns {Promise<{added: string[], notFound: string[], failed: string[]}>}
+ * @returns {Promise<{added: string[], notFound: string[], failed: string[], learned: object[]}>}
+ *   learned = new picks to save in the Tesco Products tab
  * @throws {SignedOut} when Tesco wants a sign-in; Error (with advice) when Chrome can't be reached
  */
-export async function fillTesco({ list, ai = null, port = 9222, log = () => {}, urls = { search: SEARCH, trolley: TROLLEY } }) {
+export async function fillTesco({ list, known = [], preferred: preferred_ = [], ai = null, port = 9222, log = () => {}, urls = { search: SEARCH, trolley: TROLLEY } }) {
   await ensureChrome({ port, log });
   const tab = await Tab.open(port);
-  const out = { added: [], notFound: [], failed: [] };
+  const out = { added: [], notFound: [], failed: [], learned: [] };
   try {
     await tab.goto(urls.trolley);
     const state = await tab.waitFor(pageState, 20_000);
     if (state === 'signed-out') throw new SignedOut('Tesco wants a sign-in');
 
+    const learnedNames = new Set();
     for (const row of list) {
       const label = row.item;
+      let pendingLearn = null;
       try {
-        await tab.goto(urls.search + encodeURIComponent(row.item));
-        if ((await tab.eval(pageState)) === 'signed-out') throw new SignedOut('Tesco wants a sign-in');
-        const tiles = await tab.waitFor(readTiles, 15_000, MAX_CHOICES);
-        if (!tiles || !tiles.length) { out.notFound.push(label); continue; }
-        const { index, count } = await choose(ai, row, tiles);
-        if (index < 0) { out.notFound.push(label); continue; }
-        const t = tiles[index];
+        const search = async (query) => {
+          await tab.goto(urls.search + encodeURIComponent(query));
+          if ((await tab.eval(pageState)) === 'signed-out') throw new SignedOut('Tesco wants a sign-in');
+          return (await tab.waitFor(readTiles, 15_000, MAX_CHOICES)) || [];
+        };
+        const saved = lookup(known, row.item);
+        const preferred = lookup(preferred_, row.item)?.preferred || '';
+        let t = null;
+        let count = 1;
+        let note = '';
+        if (saved) {
+          // The product we bought before: find it by its id (from the link), else its exact name.
+          const id = (saved.link.match(/products\/(\d+)/) || [])[1];
+          const tiles = await search(saved.product || row.item);
+          const hit = tiles.find((x) => id && x.id === id) || tiles.find((x) => saved.product && x.name.toLowerCase() === saved.product.toLowerCase());
+          if (hit?.canAdd) { t = hit; count = packCount(row, saved); }
+          else if (hit) note = ' (usual one unavailable, picked another)';
+        }
+        if (!t) {
+          const tiles = await search(searchQuery(row.item, preferred));
+          if (!tiles.length) { out.notFound.push(label); continue; }
+          const c = await choose(ai, { ...row, preferred }, tiles);
+          if (c.index < 0) { out.notFound.push(label); continue; }
+          t = tiles[c.index];
+          count = c.count;
+          if (!saved && !learnedNames.has(norm(row.item))) {
+            learnedNames.add(norm(row.item));
+            pendingLearn = { item: row.item, product: t.name, link: PRODUCT + t.id };
+          }
+        }
         let have = await tab.eval(tileQty, t.id);
-        if (have > 0 && have >= count) { out.added.push(`${label} (already in)`); continue; }
+        if (have > 0 && have >= count) { out.added.push(`${label} (already in)`); if (pendingLearn) out.learned.push(pendingLearn); continue; }
         let ok = true;
         for (let i = Math.max(0, have); i < count && ok; i++) {
           ok = await tab.eval(clickAdd, t.id, i > 0);
@@ -146,9 +205,10 @@ export async function fillTesco({ list, ai = null, port = 9222, log = () => {}, 
           }
           ok = changed;
         }
-        if (ok) out.added.push(count > 1 ? `${label} ×${count}` : label);
+        if (ok) out.added.push((count > 1 ? `${label} ×${count}` : label) + note);
         else out.failed.push(label);
-        log(`Tesco: ${label} -> ${t.name} x${count} ${ok ? 'added' : 'FAILED'}`);
+        if (ok && pendingLearn) out.learned.push(pendingLearn);
+        log(`Tesco: ${label} -> ${t.name} x${count} ${ok ? 'added' : 'FAILED'}${saved && !note ? ' (usual)' : ''}`);
       } catch (err) {
         if (err instanceof SignedOut) throw err;
         log(`Tesco: ${label} failed: ${err.message}`);

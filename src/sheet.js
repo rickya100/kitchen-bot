@@ -188,6 +188,38 @@ export class SheetStore {
       .map(([item, qty = '', unit = '', , , ticked]) => ({ item: String(item).trim(), qty: String(qty), unit: unit === 'each' ? '' : unit, ticked: ticked === true || String(ticked).toUpperCase() === 'TRUE' }));
   }
 
+  // ---- What to buy at Tesco ---------------------------------------------------
+  // Tesco Products: A item, B Tesco product name, C link, D pack size, E pack unit.
+  // Basil uses a saved product first, and saves new picks here so it learns.
+  // Staples E and Ingredients G hold a "preferred product" hint (e.g. "Semi-skimmed").
+
+  async getTescoProducts() {
+    const rows = await this.get(`'Tesco Products'!A2:E`).catch(() => []);
+    return rows
+      .filter((r) => r[0] && String(r[0]).trim() && (r[1] || r[2]))
+      .map(([item, product = '', link = '', packSize = '', packUnit = '']) => ({ item: String(item).trim(), product: String(product).trim(), link: String(link).trim(), packSize: String(packSize), packUnit: String(packUnit).trim() }));
+  }
+
+  async addTescoProducts(rows) {
+    if (!rows.length) return;
+    await this.api.spreadsheets.values.append({
+      spreadsheetId: this.id,
+      range: `'Tesco Products'!A1`,
+      valueInputOption: 'RAW',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: { values: rows.map((r) => [r.item, r.product, r.link, r.packSize || '', r.packUnit || '']) },
+    });
+  }
+
+  /** [{item, preferred}] from Staples column E and Ingredients column G. */
+  async getPreferred() {
+    const [st, ing] = await Promise.all([this.get('Staples!A2:E').catch(() => []), this.get('Ingredients!C2:G').catch(() => [])]);
+    const out = [];
+    for (const r of st) if (r[0] && r[4]) out.push({ item: String(r[0]).trim(), preferred: String(r[4]).trim() });
+    for (const r of ing) if (r[0] && r[4]) out.push({ item: String(r[0]).trim(), preferred: String(r[4]).trim() });
+    return out;
+  }
+
   // ---- Saving a new recipe ----------------------------------------------------
 
   /**

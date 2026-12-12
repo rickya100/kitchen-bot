@@ -176,6 +176,8 @@ Anything else you two say in the group is ignored.
 
 **Doing the shop:** say `shop` in the group. Basil opens Chrome on its own phone, searches Tesco for each thing on the list, adds a sensible match and posts what it added and what it couldn't find. It never checks out or pays: you check the trolley at tesco.com (it's the same Tesco account, so it shows on your phone or computer too) and check out yourself. Then say `done` in the group.
 
+**How Basil knows what you like:** for each item it first looks in the sheet's **Tesco Products** tab (item, Tesco product name, link, pack size, pack unit) and adds that exact product, enough packs to cover the list amount. If there's nothing saved, it uses the **Preferred product** column in Staples and Ingredients (e.g. "Semi-skimmed", "5% fat beef mince") to search and choose. Every new product it picks is saved in Tesco Products, so next time it buys the same thing. If it picked the wrong one, change or delete that row (paste the right product's tesco.com link in column C) and it'll use yours from then on.
+
 Setting that up, once, on the Basil phone:
 
 1. Open **Chrome**, go to **tesco.com**, sign in to your Tesco account and tick **Remember me**.

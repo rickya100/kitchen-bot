@@ -788,3 +788,34 @@ test('Tesco pack counts from the list quantity', async () => {
   assert.equal(defaultCount({ qty: '', unit: '' }), 1);
   assert.equal(defaultCount({ qty: '12', unit: '' }), 1);
 });
+
+test('Tesco preferences: saved products, preferred hints and pack counts', async () => {
+  const { lookup, searchQuery, packCount } = await import('../src/tesco/fill.js');
+  assert.equal(lookup([{ item: 'Eggs', product: 'X' }], 'egg').product, 'X');
+  assert.equal(lookup([{ item: 'Eggs' }], 'milk'), null);
+  assert.equal(searchQuery('Milk', 'Semi-skimmed'), 'Semi-skimmed Milk');
+  assert.equal(searchQuery('Beef mince', '5% fat beef mince'), '5% fat beef mince');
+  assert.equal(searchQuery('Milk', ''), 'Milk');
+  assert.equal(packCount({ qty: '2', unit: 'l' }, { packSize: '2.272', packUnit: 'l' }), 1);
+  assert.equal(packCount({ qty: '1', unit: 'kg' }, { packSize: '500', packUnit: 'g' }), 2);
+  assert.equal(packCount({ qty: '6', unit: '' }, { packSize: '6', packUnit: 'each' }), 1);
+  assert.equal(packCount({ qty: '2', unit: 'tin' }, { packSize: '400', packUnit: 'g' }), 2);
+});
+
+test('"shop" passes saved products and preferences to Tesco and saves new picks', async () => {
+  const store = new FakeStore();
+  store.list = [{ item: 'Milk', qty: '2', unit: 'l' }];
+  store.getTescoProducts = async () => [{ item: 'Bread', product: 'Hovis', link: '', packSize: '', packUnit: '' }];
+  store.getPreferred = async () => [{ item: 'Milk', preferred: 'Semi-skimmed' }];
+  store.addTescoProducts = async (rows) => { store.savedProducts = rows; };
+  const posted = [];
+  let got;
+  const tesco = { async fill(list, prefs) { got = prefs; return { added: ['Milk'], notFound: [], failed: [], learned: [{ item: 'Milk', product: 'Tesco Semi Skimmed Milk', link: 'https://www.tesco.com/shop/en-GB/products/1' }] }; } };
+  const bot = new KitchenBot({ store, vision: {}, tesco, announce: async (t) => posted.push(t) });
+  await bot.handleText('shop', 'Rich');
+  await bot.tescoRun;
+  assert.equal(got.known[0].product, 'Hovis');
+  assert.equal(got.preferred[0].preferred, 'Semi-skimmed');
+  assert.equal(store.savedProducts[0].product, 'Tesco Semi Skimmed Milk');
+  assert.match(posted[0], /saved 1 new pick in the Tesco Products tab/);
+});
