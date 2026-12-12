@@ -50,7 +50,7 @@ const vision = makeVision(env);
 const ai = makeText(env);
 // TESCO=phone: "shop" makes Basil fill the Tesco trolley in Chrome on this phone.
 const tesco = (env.TESCO || '').toLowerCase() === 'phone'
-  ? { fill: (list) => fillTesco({ list, ai, port: Number(env.CHROME_DEBUG_PORT) || 9222, log }) }
+  ? { fill: (list, prefs) => fillTesco({ list, ...prefs, ai, port: Number(env.CHROME_DEBUG_PORT) || 9222, log }) }
   : null;
 async function announce(text) {
   if (!groupJid || !currentSock?.user) return log('Could not post to the group (not connected):', text);

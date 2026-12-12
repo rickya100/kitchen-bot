@@ -58,7 +58,7 @@ export class KitchenBot {
    * @param {object} deps.vision  - readList(buffer, mimeType) -> [{item, qty, unit}], readRecipe(buffer, mimeType)
    * @param {object} [deps.ai]    - json(system, user) -> object; null to only use fixed commands
    * @param {string} [deps.shopperName] - who fills the basket (shown on "shop")
-   * @param {object} [deps.tesco] - fill(list) -> {added, notFound, failed}: Basil fills the Tesco trolley
+   * @param {object} [deps.tesco] - fill(list, {known, preferred}) -> {added, notFound, failed, learned}: Basil fills the Tesco trolley
    *                                 in Chrome on the phone (src/tesco). null = Rich asks Claude instead
    * @param {(text: string) => Promise} [deps.announce] - post to the group later (the basket result)
    * @param {() => Date} [deps.now]
@@ -368,7 +368,14 @@ export class KitchenBot {
   async fillTesco(list) {
     let text;
     try {
-      const res = await this.tesco.fill(list);
+      const [known, preferred] = await Promise.all([
+        this.store.getTescoProducts ? this.store.getTescoProducts().catch(() => []) : [],
+        this.store.getPreferred ? this.store.getPreferred().catch(() => []) : [],
+      ]);
+      const res = await this.tesco.fill(list, { known, preferred });
+      if (res.learned?.length && this.store.addTescoProducts) {
+        await this.store.addTescoProducts(res.learned).catch((e) => { this.log('Could not save Tesco picks:', e.message); res.learned = []; });
+      }
       text = tescoSummary(res, list.length, this.shopperName);
     } catch (err) {
       this.log('Tesco basket failed:', err.message);
