@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseItem, parseItems, mergeItems, findRow } from '../src/parse.js';
 import { parseListReply } from '../src/vision/prompt.js';
-import { KitchenBot, ingredientQuery, cookQuery, scaleQty, recipeId, isDessertWord } from '../src/commands.js';
+import { KitchenBot, ingredientQuery, cookQuery, scaleQty, recipeId, isDessertWord, listEdit, newValue } from '../src/commands.js';
 
 class FakeStore {
   constructor() {
@@ -689,4 +689,64 @@ test('the model can mark a waiting recipe as a dessert', () => {
   assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'dessert', on: true }] }), { action: 'edit', changes: [{ op: 'dessert', on: true }] });
   assert.deepEqual(normalise({ action: 'edit', changes: [{ op: 'dessert', on: 'false' }] }).changes[0], { op: 'dessert', on: false });
   assert.deepEqual(normalise({ action: 'desserts' }), { action: 'desserts' });
+});
+
+test('listEdit reads plain changes to the list and leaves chat alone', () => {
+  assert.deepEqual(listEdit('Change 14 to "little Freddie fruit oat pouch X2"'), { target: '14', item: 'Little Freddie fruit oat pouch', qty: '2', unit: undefined });
+  assert.deepEqual(listEdit('replace the milk with oat milk'), { target: 'the milk', item: 'Oat milk', qty: undefined, unit: undefined });
+  assert.deepEqual(listEdit('swap pasta for 2 bags of rice'), { target: 'pasta', item: 'Rice', qty: '2', unit: 'bag' });
+  assert.deepEqual(listEdit('make 3 x2'), { target: '3', qty: '2' });
+  assert.deepEqual(listEdit('make the bananas 6'), { target: 'the bananas', qty: '6' });
+  assert.deepEqual(listEdit('change 2 to 3 packs'), { target: '2', qty: '3', unit: 'pack' });
+  assert.deepEqual(listEdit('14 should be oat pouches'), { target: '14', item: 'Oat pouches', qty: undefined, unit: undefined });
+  assert.deepEqual(listEdit('rename #5 to Greek yoghurt'), { target: '5', item: 'Greek yoghurt', qty: undefined, unit: undefined });
+  assert.equal(listEdit('make pasta with pesto'), null);
+  assert.equal(listEdit('what time are you home?'), null);
+  assert.equal(listEdit('make it nice'), null);
+  assert.deepEqual(newValue('x2'), { qty: '2' });
+  assert.deepEqual(newValue('a dozen'), { qty: '12' });
+});
+
+test('change an item on the list by number, by name, or just its amount', async () => {
+  const { store, bot } = mk();
+  store.list = [
+    { item: 'Bread', qty: '', unit: '', source: 'text', by: 'Rich', at: '' },
+    { item: 'Little Freddie fruit', qty: '', unit: '', source: 'text', by: 'Alexandra', at: '' },
+    { item: 'Milk', qty: '2', unit: 'l', source: 'text', by: 'Rich', at: '' },
+    { item: 'Tomatoes', qty: '2', unit: 'tin', source: 'text', by: 'Rich', at: '' },
+  ];
+  assert.match(await bot.handleText('Change 2 to "little Freddie fruit oat pouch X2"', 'Alexandra'),
+    /Changed: 2\. Little Freddie fruit is now Little Freddie fruit oat pouch \(2\)/);
+  assert.deepEqual([store.list[1].item, store.list[1].qty, store.list[1].by], ['Little Freddie fruit oat pouch', '2', 'Alexandra']);
+  assert.match(await bot.handleText('replace the milk with oat milk', 'Rich'), /Milk \(2l\) is now Oat milk \(2l\)/);
+  assert.match(await bot.handleText('make the tomatoes 4', 'Rich'), /Tomatoes \(4 tin\)/);
+  assert.match(await bot.handleText('make 3 1l', 'Rich'), /Oat milk \(1l\)/);
+  assert.match(await bot.handleText('make 1 x2', 'Rich'), /Bread \(2\)/);
+  assert.match(await bot.handleText('change 9 to cheese', 'Rich'), /There's no 9 on the list \(it has 4\)/);
+  assert.equal(store.list.length, 4);
+  // A name that isn't on the list: just chat, stay quiet (no model here).
+  assert.equal(await bot.handleText('change the plan to Friday', 'Rich'), null);
+});
+
+test('plain-English list changes from the text model', async () => {
+  const ai = fakeAI({
+    'actually make that 2 loaves': { action: 'change', changes: [{ target: 'bread', item: '', qty: '2', unit: 'loaf' }] },
+    'swap the milk for oat milk pls': { action: 'change', changes: [{ target: 'milk', item: 'oat milk', qty: '', unit: '' }] },
+    'oh and the cheese should be cheddar': { action: 'change', changes: [{ target: 'cheese', item: 'cheddar' }] },
+  });
+  const { store, bot } = mk([], { ai });
+  await bot.handleText('add bread, 2l milk', 'Rich');
+  assert.match(await bot.handleText('actually make that 2 loaves', 'Rich'), /Bread is now Bread \(2 loaf\)/);
+  assert.match(await bot.handleText('swap the milk for oat milk pls', 'Alexandra'), /Milk \(2l\) is now Oat milk \(2l\)/);
+  assert.equal(await bot.handleText('oh and the cheese should be cheddar', 'Rich'), null, 'not on the list and not addressed: quiet');
+  assert.equal(store.list.length, 2);
+  assert.deepEqual(normalise({ action: 'change', changes: [{ target: '#3', item: '', qty: '' }] }), { action: 'none' });
+  assert.deepEqual(normalise({ action: 'change', changes: [{ n: 3, item: 'oat milk' }] }), { action: 'change', changes: [{ target: '3', item: 'Oat milk' }] });
+});
+
+test('"change 2 to ..." still edits a waiting photo, not the list', async () => {
+  const { store, bot } = mk([{ item: 'Milk', qty: '', unit: '' }, { item: 'Bred', qty: '', unit: '' }]);
+  await bot.handleImage(Buffer.from('x'), 'image/jpeg', '', 'Rich');
+  assert.match(await bot.handleText('change 2 to bread', 'Rich'), /Bread/);
+  assert.equal(store.list.length, 0);
 });

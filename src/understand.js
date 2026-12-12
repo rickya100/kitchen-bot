@@ -5,6 +5,7 @@
 const ACTIONS = `Actions (pick exactly one):
 - add: things to put on the shopping list. {"action":"add","items":[{"item":"Eggs","qty":"","unit":""}]}
 - remove: take things off the list (bought, not needed). {"action":"remove","items":["eggs"]}
+- change: alter something ALREADY on the shopping list: correct or rename it, swap it for something else, or set how many ("change 14 to oat pouches x2", "make the bananas 6", "swap the milk for oat milk", "actually make that 2 loaves", "the eggs should be a 12 pack", "no, I meant semi-skimmed"). One entry per item changed. target = the list number if they give one, otherwise the item's name as it is on the list; item = the new name, only if the name changes; qty/unit only if they say an amount. {"action":"change","changes":[{"target":"14","item":"Little Freddie fruit oat pouch","qty":"2","unit":""}]}
 - list: show the shopping list.
 - recipes: show all recipes.
 - desserts: show the saved desserts / puddings.
@@ -102,6 +103,7 @@ ${ACTIONS}${edit}
 
 Rules:
 - Use "add" when someone says the household needs something, has run out, or is low ("we're out of eggs", "need loo roll", "can you add oat milk"). Use British item names, capitalised, singular quantities as numbers ("2 tins of chickpeas" -> {"item":"Chickpeas","qty":"2","unit":"tin"}). Units: g, kg, ml, l, pint, pack, tin, jar, bottle, bag, box, loaf, or "".
+- Use "change" (not "add" or "remove") when they want something already on the list to be different: a new name, a different product, or a new amount. Numbers refer to the list as Basil last showed it.
 - Use the recent messages to understand follow-ups ("and bread", "actually make that 2", "that one", "yes do that").
 - Use "none" for chat between the two of them, plans, feelings, questions not about food shopping, recipes or meals, and for someone saying THEY will buy something themselves ("I'll grab milk on the way home").
 - If unsure, use "none" (but never for a message addressed to you).
@@ -147,6 +149,10 @@ export function normalise(r) {
       const items = list(r.items).map((i) => str(typeof i === 'string' ? i : i?.item)).filter(Boolean);
       return items.length ? { action, items } : { action: 'none' };
     }
+    case 'change': {
+      const changes = list(r.changes).map(normListChange).filter(Boolean);
+      return changes.length ? { action, changes } : { action: 'none' };
+    }
     case 'search':
       return str(r.ingredient) ? { action, ingredient: str(r.ingredient) } : { action: 'recipes' };
     case 'cook': {
@@ -180,6 +186,21 @@ export function normalise(r) {
     default:
       return { action: 'none' };
   }
+}
+
+/** One change to a row already on the shopping list; null if it says nothing. Empty fields mean keep. */
+function normListChange(c) {
+  if (!c || typeof c !== 'object') return null;
+  const target = str(c.target ?? c.n ?? c.from);
+  const item = str(c.item ?? c.name ?? c.to);
+  const qty = str(c.qty ?? c.quantity);
+  const unit = str(c.unit);
+  if (!target || (!item && !qty)) return null;
+  const out = { target: target.replace(/^#/, '') };
+  if (item) out.item = item.charAt(0).toUpperCase() + item.slice(1);
+  if (qty) out.qty = qty;
+  if (unit) out.unit = unit;
+  return out;
 }
 
 /** One change from an "edit" answer, checked; null if it makes no sense. */
