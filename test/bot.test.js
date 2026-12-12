@@ -750,3 +750,41 @@ test('"change 2 to ..." still edits a waiting photo, not the list', async () => 
   assert.match(await bot.handleText('change 2 to bread', 'Rich'), /Bread/);
   assert.equal(store.list.length, 0);
 });
+
+test('"shop" fills the Tesco basket in the background and posts the result', async () => {
+  const store = new FakeStore();
+  store.list = [{ item: 'Milk', qty: '2', unit: 'l' }, { item: 'Tahini', qty: '', unit: '' }];
+  const posted = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const tesco = { calls: 0, async fill(list) { this.calls++; await gate; return { added: [list[0].item], notFound: ['Tahini'], failed: [] }; } };
+  const bot = new KitchenBot({ store, vision: {}, tesco, announce: async (t) => posted.push(t) });
+  assert.match(await bot.handleText('shop', 'Alexandra'), /Filling the Tesco basket now/);
+  assert.match(await bot.handleText('shop', 'Rich'), /already filling/);
+  assert.equal(tesco.calls, 1);
+  release();
+  await bot.tescoRun;
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], /added 1 of 2\. Not found: Tahini\. Rich, check the trolley/);
+  assert.equal(bot.tescoRun, null);
+});
+
+test('"shop" says when Tesco has signed Basil out', async () => {
+  const store = new FakeStore();
+  store.list = [{ item: 'Milk', qty: '', unit: '' }];
+  const posted = [];
+  const err = Object.assign(new Error('Tesco wants a sign-in'), { name: 'SignedOut' });
+  const bot = new KitchenBot({ store, vision: {}, tesco: { fill: async () => { throw err; } }, announce: async (t) => posted.push(t) });
+  await bot.handleText('shop', 'Rich');
+  await bot.tescoRun;
+  assert.match(posted[0], /signed me out.*sign in at tesco\.com/);
+});
+
+test('Tesco pack counts from the list quantity', async () => {
+  const { defaultCount } = await import('../src/tesco/fill.js');
+  assert.equal(defaultCount({ qty: '2', unit: '' }), 2);
+  assert.equal(defaultCount({ qty: '2', unit: 'tin' }), 2);
+  assert.equal(defaultCount({ qty: '500', unit: 'g' }), 1);
+  assert.equal(defaultCount({ qty: '', unit: '' }), 1);
+  assert.equal(defaultCount({ qty: '12', unit: '' }), 1);
+});

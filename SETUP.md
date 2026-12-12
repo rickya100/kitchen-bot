@@ -164,7 +164,7 @@ In the Kitchen group:
 | *(a recipe link)* | "Found Veggie chilli (serves 4): 1. … Save it?" Reply **yes** to save it as the next recipe ID, or fix it first: `3 garlic`, `drop 2`, `also lemon`, `call it Mum's chilli`, `no` |
 | *(cookbook photo with the caption "recipe")* | The same, from the photo |
 | `recipe dessert <link>`, `pudding <link>`, or a photo captioned "dessert" / "pudding" | Saved to the **Desserts** tab (IDs D001, D002...). `desserts` lists them, `cook muffins` shows one, but `plan this week` never picks a dessert. Say "it's a dessert" or "it's a main" before saving to move a recipe |
-| `shop` | Says the list is ready |
+| `shop` | Fills the Tesco basket from the list (once set up, see below), or says the list is ready |
 | `done` | After the shop: saves the list to History and clears it |
 | `help` | Shows the commands |
 
@@ -174,7 +174,18 @@ In the Kitchen group:
 
 Anything else you two say in the group is ignored.
 
-**Doing the shop:** when the bot says the list is ready, open the Claude project and say **"fill the Tesco basket from Next Shop"**. Claude adds everything to your Tesco basket in the built-in browser, and you check out and pay yourself. Then say `done` in the group.
+**Doing the shop:** say `shop` in the group. Basil opens Chrome on its own phone, searches Tesco for each thing on the list, adds a sensible match and posts what it added and what it couldn't find. It never checks out or pays: you check the trolley at tesco.com (it's the same Tesco account, so it shows on your phone or computer too) and check out yourself. Then say `done` in the group.
+
+Setting that up, once, on the Basil phone:
+
+1. Open **Chrome**, go to **tesco.com**, sign in to your Tesco account and tick **Remember me**.
+2. Connect the phone to your home Wi-Fi. In **Settings > Developer options**, check **USB debugging** is still on, then turn on **Wireless debugging**.
+3. In Termux, type `kb tesco` and follow it. It asks for the pairing port and 6-digit code from **Wireless debugging > Pair device with pairing code** (split screen helps), checks Tesco is signed in, and turns the feature on.
+4. Try `kb tesco milk eggs`: it shows what Basil would pick, without adding anything.
+
+If the phone restarts or changes Wi-Fi, Android may switch wireless debugging off. Basil will say so in the group when you say `shop`; turn it back on and run `kb tesco`. If Tesco signs the phone out, Basil says that too: sign in again in Chrome. Without this set up, `shop` just tells you to ask Claude in the project to fill the basket.
+
+Heads-up: this drives tesco.com the way a person would, but Tesco's terms don't allow automated use, and a change to their site can break it until the code is updated.
 
 The list lives in the **Next Shop** tab of the sheet, so you can also edit it there.
 

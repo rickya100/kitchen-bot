@@ -25,6 +25,7 @@ import { SheetStore } from './sheet.js';
 import { makeVision } from './vision/index.js';
 import { makeText } from './ai.js';
 import { nudgeDue, parseNudge } from './nudge.js';
+import { fillTesco } from './tesco/fill.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -47,7 +48,16 @@ for (const k of ['SHEET_ID', 'GOOGLE_APPLICATION_CREDENTIALS']) {
 const store = new SheetStore({ spreadsheetId: env.SHEET_ID, keyFile: env.GOOGLE_APPLICATION_CREDENTIALS });
 const vision = makeVision(env);
 const ai = makeText(env);
-const bot = new KitchenBot({ store, vision, ai, shopperName: env.SHOPPER_NAME || 'Rich', log });
+// TESCO=phone: "shop" makes Basil fill the Tesco trolley in Chrome on this phone.
+const tesco = (env.TESCO || '').toLowerCase() === 'phone'
+  ? { fill: (list) => fillTesco({ list, ai, port: Number(env.CHROME_DEBUG_PORT) || 9222, log }) }
+  : null;
+async function announce(text) {
+  if (!groupJid || !currentSock?.user) return log('Could not post to the group (not connected):', text);
+  await currentSock.sendMessage(groupJid, { text });
+}
+const bot = new KitchenBot({ store, vision, ai, tesco, announce, shopperName: env.SHOPPER_NAME || 'Rich', log });
+log(tesco ? '"shop" fills the Tesco basket in Chrome on this phone.' : '"shop" asks Rich to get Claude to fill the basket (TESCO=phone to do it here).');
 log(ai ? `Plain English on (${ai.model}).` : 'Plain English off: fixed commands only.');
 
 const title = await store.init();
@@ -206,6 +216,7 @@ function markBusy() {
   try {
     let until = Date.now() + 15 * 60 * 1000;
     if (bot.pendingActive()) until = Math.max(until, bot.pending.at + 3 * 60 * 60 * 1000);
+    if (bot.tescoRun) until = Math.max(until, Date.now() + 45 * 60 * 1000); // don't restart mid-shop
     mkdirSync(new URL('../run/', import.meta.url), { recursive: true });
     writeFileSync(BUSY_FILE, String(until));
   } catch {}
